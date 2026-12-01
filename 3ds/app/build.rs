@@ -15,6 +15,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/clock.c");
     println!("cargo:rerun-if-changed=src/fs_guard.c");
     println!("cargo:rerun-if-changed=src/ui_renderer.h");
+    println!("cargo:rerun-if-changed=src/media_limits.h");
     println!("cargo:rerun-if-changed=src/stb_truetype.h");
     println!("cargo:rerun-if-changed=src/stb_image.h");
     println!("cargo:rerun-if-changed=src/dr_mp3.h");

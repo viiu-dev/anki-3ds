@@ -345,6 +345,8 @@ old3ds-app-assets-tests:
     ANKI_3DS_ASSET_TEST_ROOT="$trial" "$trial/tests"
     PATH="$HOME/.cargo/bin:$PATH" rustc +nightly-2026-10-12 --edition 2021 --test 3ds/app/src/time_correction.rs -o "$trial/clock-tests"
     "$trial/clock-tests"
+    cc -std=c11 -Wall -Wextra -Werror 3ds/testing/media_limits.c -o "$trial/media-limits"
+    "$trial/media-limits"
 
 old3ds-app-package:
     python3 3ds/app/package.py
@@ -460,3 +462,6 @@ old3ds-review-text-tests:
     mkdir -p out/3ds
     PATH="$HOME/.cargo/bin:$PATH" rustup run nightly-2026-10-12 rustc --edition 2021 --test 3ds/app/src/review_text.rs -o out/3ds/review-text-tests
     out/3ds/review-text-tests
+
+old3ds-restore-test *args:
+    python3 3ds/testing/restore.py {{args}}

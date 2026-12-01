@@ -255,7 +255,13 @@ impl MediaManager {
     /// Filenames recorded in the media database, read without scanning the
     /// media folder.
     pub fn known_file_names(&self) -> Result<Vec<String>> {
-        self.db.file_names()
+        let mut names = Vec::new();
+        self.for_each_file_name(|name| names.push(name.to_owned()))?;
+        Ok(names)
+    }
+
+    pub fn for_each_file_name(&self, visit: impl FnMut(&str)) -> Result<()> {
+        self.db.for_each_file_name(visit)
     }
 
     pub fn all_checksums_after_checking(

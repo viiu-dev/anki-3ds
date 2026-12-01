@@ -7,6 +7,7 @@ use std::ffi::CString;
 use std::os::raw::c_char;
 use std::os::raw::c_int;
 use std::os::raw::c_void;
+use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
 
@@ -78,11 +79,14 @@ extern "C" {
         font_size: usize,
         fallback_data: *const c_void,
         fallback_size: usize,
+        new_3ds: bool,
     ) -> bool;
     fn ui_set_theme(theme: *const Theme);
     fn ui_wifi_connected() -> bool;
     fn ui_wifi_connected_now() -> bool;
     fn ui_fini();
+    fn ui_lower_worker_priority();
+    fn ui_media_image_limit() -> c_int;
     fn ui_frame_begin();
     fn ui_frame_end();
     fn ui_target_top(bg_color: u32);
@@ -307,8 +311,13 @@ impl Ui {
                 CARD_FONT.len(),
                 FALLBACK_FONT.as_ptr().cast(),
                 FALLBACK_FONT.len(),
+                anki::is_new_3ds(),
             )
         }
+    }
+
+    pub fn lower_worker_priority() {
+        unsafe { ui_lower_worker_priority() }
     }
 
     pub fn fini() {
@@ -481,26 +490,48 @@ impl Ui {
         unsafe { ui_reset_card_text() }
     }
 
+    pub fn take_requested_image() -> Option<String> {
+        REQUESTED_IMAGE.take()
+    }
+
     pub fn media_image(path: &str) -> ImageLoad {
         let Some(_guard) = try_lock_codec() else {
             return ImageLoad::Busy;
         };
-        if let Some(found) = Self::media_image_locked(path) {
-            return ImageLoad::Ready(found.0, found.1, found.2);
+        if MEDIA_REFRESH.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            unsafe { ui_media_refresh() };
         }
-        fallback_media_path(path)
-            .and_then(|root| Self::media_image_locked(&root))
-            .map_or(ImageLoad::Missing, |(id, width, height)| {
-                ImageLoad::Ready(id, width, height)
-            })
+        let primary = Self::media_image_locked(path);
+        if matches!(primary, ImageLoad::Ready(..)) {
+            return primary;
+        }
+        let fallback = fallback_media_path(path)
+            .map_or(ImageLoad::Missing, |path| Self::media_image_locked(&path));
+        if matches!(fallback, ImageLoad::Ready(..)) {
+            return fallback;
+        }
+        if matches!(primary, ImageLoad::Busy) || matches!(fallback, ImageLoad::Busy) {
+            REQUESTED_IMAGE.with_borrow_mut(|slot| {
+                if slot.is_none() {
+                    *slot = Some(path.to_owned());
+                }
+            });
+            return ImageLoad::Busy;
+        }
+        ImageLoad::Missing
     }
 
-    fn media_image_locked(path: &str) -> Option<(i32, i32, i32)> {
-        let c_str = CString::new(path.as_bytes()).ok()?;
+    fn media_image_locked(path: &str) -> ImageLoad {
+        let Ok(c_str) = CString::new(path.as_bytes()) else {
+            return ImageLoad::Missing;
+        };
         let mut width = 0;
         let mut height = 0;
-        let id = unsafe { ui_media_image(c_str.as_ptr(), &mut width, &mut height) };
-        (id >= 0).then_some((id, width, height))
+        match unsafe { ui_media_image(c_str.as_ptr(), &mut width, &mut height) } {
+            -2 => ImageLoad::Busy,
+            id if id >= 0 => ImageLoad::Ready(id, width, height),
+            _ => ImageLoad::Missing,
+        }
     }
 
     pub fn media_draw(id: i32, x: f32, y: f32, w: f32, h: f32) {
@@ -527,8 +558,7 @@ impl Ui {
     }
 
     pub fn media_refresh() {
-        let _guard = lock_codec();
-        unsafe { ui_media_refresh() }
+        MEDIA_REFRESH.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn audio_play(path: &str) -> AudioAttempt {
@@ -916,13 +946,20 @@ struct PlacedBox {
     style: BoxStyle,
 }
 
-const MEDIA_IMAGE_SLOTS: usize = 8;
+fn media_image_limit() -> usize {
+    unsafe { ui_media_image_limit() as usize }
+}
 
 fn image_name(path: &str) -> &str {
     path.rsplit(|ch| ch == '/' || ch == '\\')
         .next()
         .unwrap_or(path)
 }
+
+thread_local! {
+    static REQUESTED_IMAGE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+static MEDIA_REFRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 static CODEC_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
@@ -968,8 +1005,10 @@ fn fallback_media_path(path: &str) -> Option<String> {
 
 #[derive(Default)]
 pub struct RichTextLayout {
-    html: String,
-    css: String,
+    html: Arc<str>,
+    css: Arc<str>,
+    parser: Option<std::thread::JoinHandle<Vec<Block>>>,
+    blocks: Vec<Block>,
     dark_mode: bool,
     media_syncing: bool,
     image_paths: Vec<String>,
@@ -1016,6 +1055,10 @@ struct LayoutScratch<'a> {
 }
 
 impl RichTextLayout {
+    pub fn parsing(&self) -> bool {
+        self.parser.is_some()
+    }
+
     pub fn invalidate(&mut self) {
         self.ready = false;
     }
@@ -1035,11 +1078,19 @@ impl RichTextLayout {
     ) {
         let font_scale = font_scale.clamp(0.5, 2.5);
         let spacing = super::i18n::spacing_factor();
-        if self.ready
-            && self.html == html
-            && self.css == css
-            && self.dark_mode == dark_mode
-            && self.media_syncing == media_syncing
+        let changed =
+            self.html.as_ref() != html || self.css.as_ref() != css || self.dark_mode != dark_mode;
+        if self
+            .parser
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+        {
+            return;
+        }
+        if let Some(thread) = self.parser.take() {
+            self.blocks = thread.join().unwrap_or_default();
+        }
+        if self.ready && !changed && self.media_syncing == media_syncing
             && self.image_paths == images
             && (self.width - width).abs() < 0.01
             && (self.font_scale - font_scale).abs() < 0.001
@@ -1049,11 +1100,31 @@ impl RichTextLayout {
         {
             return;
         }
-        self.html.clear();
-        self.html.push_str(html);
-        self.css.clear();
-        self.css.push_str(css);
-        self.dark_mode = dark_mode;
+        if changed {
+            self.html = html.into();
+            self.css = css.into();
+            self.dark_mode = dark_mode;
+            self.ready = false;
+            self.blocks.clear();
+            if html.len().saturating_add(css.len()) > 8192 {
+                let html = Arc::clone(&self.html);
+                let css = Arc::clone(&self.css);
+                self.parser = std::thread::Builder::new()
+                    .name("card-html".into())
+                    .stack_size(512 * 1024)
+                    .spawn(move || {
+                        Ui::lower_worker_priority();
+                        super::review_text::parse_html_with_css(&html, &css, dark_mode)
+                    })
+                    .ok();
+                if self.parser.is_some() {
+                    self.controls.clear();
+                    self.hint_order.clear();
+                    return;
+                }
+            }
+            self.blocks = super::review_text::parse_html_with_css(html, css, dark_mode);
+        }
         self.media_syncing = media_syncing;
         self.image_paths.clear();
         self.image_paths.extend(images.iter().cloned());
@@ -1067,7 +1138,7 @@ impl RichTextLayout {
         self.typed.push_str(typed);
         self.open_hints = hints_open.clone();
 
-        let blocks = super::review_text::parse_html_with_css(html, css, dark_mode);
+        let blocks = std::mem::take(&mut self.blocks);
         self.hint_order = collect_hint_ids(&blocks);
         let anim_busy = self.open_anims(&blocks, media_syncing);
         let nominal = CARD_LINE_HEIGHT * font_scale * spacing;
@@ -1112,7 +1183,7 @@ impl RichTextLayout {
         );
         if !scratch.saw_img_tag {
             for path in images {
-                if scratch.used_images.contains(path) || scratch.images.len() >= MEDIA_IMAGE_SLOTS {
+                if scratch.used_images.contains(path) || scratch.images.len() >= media_image_limit() {
                     continue;
                 }
                 if !first {
@@ -1133,6 +1204,7 @@ impl RichTextLayout {
                 first = false;
             }
         }
+        self.blocks = blocks;
         self.content_height = cursor;
         self.lines = scratch.lines;
         self.images = scratch.images;
@@ -1156,6 +1228,9 @@ impl RichTextLayout {
     }
 
     pub fn tick_anims(&self, elapsed_ms: u32) {
+        if self.parser.is_some() {
+            return;
+        }
         for anim in &self.anims {
             if anim.supported && anim.still_tex.is_none() && anim.id >= 0 && anim.playing {
                 Ui::anim_tick(anim.id, elapsed_ms);
@@ -1668,6 +1743,9 @@ impl RichTextLayout {
     }
 
     pub fn draw_offset(&self, scroll: f32, offset_x: f32, offset_y: f32) {
+        if self.parser.is_some() {
+            return;
+        }
         if self.lines.is_empty()
             && self.images.is_empty()
             && self.pending_images.is_empty()
@@ -2450,7 +2528,7 @@ impl RichTextLayout {
                     if max_w.is_some_and(|w| w <= 20.0) && max_h.is_some_and(|h| h <= 20.0) {
                         continue;
                     }
-                    if scratch.images.len() >= MEDIA_IMAGE_SLOTS {
+                    if scratch.images.len() >= media_image_limit() {
                         continue;
                     }
                     if draft.has_content() || draft.marker.is_some() {

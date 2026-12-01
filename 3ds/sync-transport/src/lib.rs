@@ -849,6 +849,18 @@ fn alloc_with_backoff(min_cap: usize, desired_cap: usize) -> Option<Vec<u8>> {
 }
 
 fn decompress_zstd_body_if_needed(body: Vec<u8>) -> HttpResult<Vec<u8>> {
+    #[cfg(target_os = "horizon")]
+    let limit = if anki::is_new_3ds() {
+        MAX_DECOMPRESSED_BYTES
+    } else {
+        12 * 1024 * 1024
+    };
+    #[cfg(not(target_os = "horizon"))]
+    let limit = MAX_DECOMPRESSED_BYTES;
+    decompress_with_limit(body, limit)
+}
+
+fn decompress_with_limit(body: Vec<u8>, limit: usize) -> HttpResult<Vec<u8>> {
     if body.len() >= 4 && body[0..4] == [0x28, 0xb5, 0x2f, 0xfd] {
         // Single-pass ZSTD_decompressDCtx (~150 KiB DCtx) instead of ZSTD_DStream,
         // which tries to malloc a contiguous windowSize buffer (up to ~8.4 MiB)
@@ -874,10 +886,10 @@ fn decompress_zstd_body_if_needed(body: Vec<u8>) -> HttpResult<Vec<u8>> {
             zstd::zstd_safe::get_frame_content_size(&body),
         ) {
             (Ok(frame_len), Ok(Some(known))) if frame_len == body.len() => {
-                if known > MAX_DECOMPRESSED_BYTES as u64 {
+                if known > limit as u64 {
                     return Err(HttpError::new_without_source(
                         StatusCode::PAYLOAD_TOO_LARGE,
-                        "decompressed sync response exceeds 16 MiB budget",
+                        "decompressed sync response exceeds memory budget",
                     ));
                 }
                 Some(known as usize)
@@ -891,7 +903,7 @@ fn decompress_zstd_body_if_needed(body: Vec<u8>) -> HttpResult<Vec<u8>> {
                 1,
                 body.len()
                     .saturating_mul(4)
-                    .clamp(4096, MAX_DECOMPRESSED_BYTES),
+                    .clamp(4096.min(limit), limit),
             ),
         };
 
@@ -905,10 +917,10 @@ fn decompress_zstd_body_if_needed(body: Vec<u8>) -> HttpResult<Vec<u8>> {
 
             match dctx.decompress(&mut out, &body) {
                 Ok(written) => {
-                    if written > MAX_DECOMPRESSED_BYTES {
+                    if written > limit {
                         return Err(HttpError::new_without_source(
                             StatusCode::PAYLOAD_TOO_LARGE,
-                            "decompressed sync response exceeds 16 MiB budget",
+                            "decompressed sync response exceeds memory budget",
                         ));
                     }
                     if out.capacity() > written.saturating_add(65536) {
@@ -923,17 +935,17 @@ fn decompress_zstd_body_if_needed(body: Vec<u8>) -> HttpResult<Vec<u8>> {
                     {
                         let prev_cap = out.capacity();
                         drop(out);
-                        if prev_cap >= MAX_DECOMPRESSED_BYTES {
+                        if prev_cap >= limit {
                             return Err(HttpError::new_without_source(
                                 StatusCode::PAYLOAD_TOO_LARGE,
-                                "decompressed sync response exceeds 16 MiB budget",
+                                "decompressed sync response exceeds memory budget",
                             ));
                         }
                         min_cap = prev_cap + 1;
                         desired_cap = prev_cap
                             .saturating_mul(2)
                             .max(4096)
-                            .min(MAX_DECOMPRESSED_BYTES);
+                            .min(limit);
                         continue;
                     }
                     let status = if err_code
@@ -1348,6 +1360,17 @@ mod tests {
     use anki::sync::collection::protocol::SyncClient;
 
     use super::*;
+
+    #[test]
+    fn smaller_budget_accepts_boundary_and_rejects_oversized_output() {
+        let payload = vec![42; 8192];
+        let encoded = compress_low_mem(&payload).unwrap();
+        assert!(decompress_with_limit(encoded.clone(), payload.len() - 1).is_err());
+        assert_eq!(
+            decompress_with_limit(encoded, payload.len()).unwrap(),
+            payload
+        );
+    }
 
     #[test]
     fn response_preserves_binary_bytes() {

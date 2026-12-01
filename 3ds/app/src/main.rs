@@ -226,7 +226,7 @@ fn browse_status(status: &backend::CardStatus) -> String {
 #[derive(Default)]
 struct ReviewState {
     typed: Option<String>,
-    hints_open: Vec<u16>,
+    hints_open: HashSet<u16>,
     media_sel: usize,
     media_playing: bool,
     media_ready: bool,
@@ -239,15 +239,9 @@ struct RevealedHtml {
 }
 
 impl ReviewState {
-    fn hints_set(&self) -> HashSet<u16> {
-        self.hints_open.iter().copied().collect()
-    }
-
     fn toggle_hint(&mut self, id: u16) {
-        if let Some(index) = self.hints_open.iter().position(|hint| *hint == id) {
-            self.hints_open.remove(index);
-        } else {
-            self.hints_open.push(id);
+        if !self.hints_open.remove(&id) {
+            self.hints_open.insert(id);
         }
     }
 }
@@ -780,6 +774,7 @@ enum PrefetchFile {
 
 fn prefetch_for_card(backend: &Backend, card: &backend::OfferedCard) -> Vec<PrefetchFile> {
     let mut files = Vec::new();
+    let images = if anki::is_new_3ds() { 4 } else { 2 };
     for item in card
         .question_media
         .iter()
@@ -788,17 +783,17 @@ fn prefetch_for_card(backend: &Backend, card: &backend::OfferedCard) -> Vec<Pref
     {
         if backend.media_exists(&item.filename) {
             files.push(PrefetchFile::Audio(backend.media_path(&item.filename)));
+            break;
         }
     }
     for item in card
-        .answer_media
+        .question_media
         .iter()
-        .chain(card.question_media.iter())
-        .filter(|item| item.kind == backend::MediaKind::Image)
+        .chain(card.answer_media.iter())
+        .filter(|item| item.kind == backend::MediaKind::Image && backend.media_exists(&item.filename))
+        .take(images)
     {
-        if backend.media_exists(&item.filename) {
-            files.push(PrefetchFile::Image(backend.media_path(&item.filename)));
-        }
+        files.push(PrefetchFile::Image(backend.media_path(&item.filename)));
     }
     files
 }
@@ -807,6 +802,7 @@ struct PrefetchQueue {
     generation: u32,
     files: Vec<PrefetchFile>,
     pending: bool,
+    clear: bool,
     shutdown: bool,
 }
 
@@ -827,6 +823,7 @@ impl Prefetch {
                 generation: 0,
                 files: Vec::new(),
                 pending: false,
+                clear: false,
                 shutdown: false,
             }),
             std::sync::Condvar::new(),
@@ -836,35 +833,44 @@ impl Prefetch {
         let handle = std::thread::Builder::new()
             .name("prefetch".into())
             .stack_size(256 * 1024)
-            .spawn(move || loop {
-                let (gen_id, files) = {
-                    let (lock, cv) = &*worker_state;
-                    let mut guard = lock
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    while !guard.pending && !guard.shutdown {
-                        guard = cv
-                            .wait(guard)
+            .spawn(move || {
+                Ui::lower_worker_priority();
+                loop {
+                    let (gen_id, files, clear) = {
+                        let (lock, cv) = &*worker_state;
+                        let mut guard = lock
+                            .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    }
-                    if guard.shutdown {
-                        break;
-                    }
-                    guard.pending = false;
-                    (guard.generation, std::mem::take(&mut guard.files))
-                };
-                Ui::media_prefetch_clear();
-                Ui::audio_prefetch_clear();
-                for file in files {
-                    if worker_gen.load(std::sync::atomic::Ordering::Acquire) != gen_id {
-                        break;
-                    }
-                    match file {
-                        PrefetchFile::Image(path) => {
-                            Ui::media_prefetch(&path);
+                        while !guard.pending && !guard.shutdown {
+                            guard = cv
+                                .wait(guard)
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
                         }
-                        PrefetchFile::Audio(path) => {
-                            Ui::audio_prefetch(&path);
+                        if guard.shutdown {
+                            break;
+                        }
+                        guard.pending = false;
+                        (
+                            guard.generation,
+                            std::mem::take(&mut guard.files),
+                            guard.clear,
+                        )
+                    };
+                    if clear {
+                        Ui::media_prefetch_clear();
+                        Ui::audio_prefetch_clear();
+                    }
+                    for file in files {
+                        if worker_gen.load(std::sync::atomic::Ordering::Acquire) != gen_id {
+                            break;
+                        }
+                        match file {
+                            PrefetchFile::Image(path) => {
+                                Ui::media_prefetch(&path);
+                            }
+                            PrefetchFile::Audio(path) => {
+                                Ui::audio_prefetch(&path);
+                            }
                         }
                     }
                 }
@@ -913,8 +919,28 @@ impl Prefetch {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.generation = next;
             guard.files = files;
+            guard.clear = true;
             guard.pending = true;
             cv.notify_one();
+        }
+    }
+
+    fn poll(&mut self) {
+        let Some(path) = Ui::take_requested_image() else {
+            return;
+        };
+        self.ensure_worker();
+        if let Some(shared) = &self.state {
+            let (lock, cv) = &**shared;
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !guard.pending {
+                guard.files.push(PrefetchFile::Image(path));
+                guard.clear = false;
+                guard.pending = true;
+                cv.notify_one();
+            }
         }
     }
 }
@@ -1437,7 +1463,6 @@ enum Screen {
     SettingsBackups {
         selected: usize,
         backups: Vec<backup::Entry>,
-        status: Option<String>,
         previous: Box<Screen>,
     },
     BackupConfirm {
@@ -1504,6 +1529,8 @@ enum Action {
     Bury,
     Filter(usize),
     Restore,
+    CreateBackup,
+    RestoreBackup,
     PlayAudio(Option<usize>),
     AudioPage(i32),
     TypeAnswer,
@@ -1896,7 +1923,10 @@ fn settings_items(category: SettingsCategory) -> &'static [SettingsItem] {
         SettingsCategory::Audio => &AUDIO_ITEMS,
         SettingsCategory::Controls => &CONTROLS_ITEMS,
         SettingsCategory::Network => &NETWORK_ITEMS,
-        SettingsCategory::Backups => &[],
+        SettingsCategory::Backups => &[
+            SettingsItem::Action(Action::CreateBackup, "Create backup now"),
+            SettingsItem::Action(Action::RestoreBackup, "Restore from backup"),
+        ],
         SettingsCategory::System => &SYSTEM_ITEMS,
         SettingsCategory::Language => &LANGUAGE_ITEMS,
     }
@@ -2545,11 +2575,18 @@ fn main() {
     let mut last_autoplay_card: Option<(i64, bool)> = None;
     let mut last_review_card: Option<(i64, bool)> = None;
     let mut card_media_pending = false;
+    let mut image_paths = Vec::new();
     let mut prefetch = Prefetch::default();
     let mut playing_audio: Option<String> = None;
     let mut audio_queue: Vec<(String, String)> = Vec::new();
     let mut audio_queue_pos = 0usize;
     let mut frame: u64 = 0;
+    let mut sampled_heap_peak = anki_3ds_sqlite_vfs::heap_used();
+    let mut longest_frame = Duration::ZERO;
+    let mut review_frames = 0u64;
+    let mut review_frames_over_50ms = 0u64;
+    let mut longest_review_frame = Duration::ZERO;
+    let mut previous_frame = Instant::now();
     let mut top_layout = TextLayout::default();
     let mut top_card = RichTextLayout::default();
     let mut ui_anim = anim::UiAnimState::new();
@@ -2583,6 +2620,18 @@ fn main() {
     let trace_touch = fs::metadata("sdmc:/3ds/anki-3ds/trace-touch").is_ok();
 
     while apt.main_loop() {
+        let now = Instant::now();
+        let frame_time = now.duration_since(previous_frame);
+        longest_frame = longest_frame.max(frame_time);
+        if matches!(last_state.as_str(), "QUESTION" | "ANSWER") {
+            review_frames += 1;
+            review_frames_over_50ms += u64::from(frame_time > Duration::from_millis(50));
+            longest_review_frame = longest_review_frame.max(frame_time);
+        }
+        previous_frame = now;
+        if frame % 16 == 0 {
+            sampled_heap_peak = sampled_heap_peak.max(anki_3ds_sqlite_vfs::heap_used());
+        }
         leds::poll_wakeup();
         if clock::ready() {
             clock_auto_done = true;
@@ -2872,6 +2921,8 @@ fn main() {
             && down.contains(KeyPad::X)
         {
             Action::Save
+        } else if matches!(screen, Screen::Error(_)) && down.contains(KeyPad::X) {
+            Action::RestoreBackup
         } else if matches!(screen, Screen::Browser(_)) && down.contains(KeyPad::X) {
             Action::Search
         } else if matches!(screen, Screen::SettingsToolbar { .. }) && down.contains(KeyPad::Y) {
@@ -2913,6 +2964,7 @@ fn main() {
             let y = y as f32;
             anim::record_touch(x, y);
             action = match &mut screen {
+                Screen::Error(_) if (32.0..288.0).contains(&x) && (150.0..178.0).contains(&y) => Action::RestoreBackup,
                 Screen::SyncWait if y >= 194.0 => Action::Back,
                 Screen::SyncChoice {
                     upload_ok,
@@ -3192,7 +3244,7 @@ fn main() {
                 Screen::SettingsBackups {
                     selected, backups, ..
                 } => {
-                    let length = backups.len() + 1;
+                    let length = backups.len();
                     let start = list_start(*selected, length);
                     if let Some(index) = list_hit(x, y, start, length) {
                         *selected = index;
@@ -3413,12 +3465,6 @@ fn main() {
                     if let Screen::Settings { selected, previous } = old {
                         let settings = Screen::Settings { selected, previous };
                         screen = match category {
-                            SettingsCategory::Backups => Screen::SettingsBackups {
-                                selected: 0,
-                                backups: backup::list(),
-                                status: None,
-                                previous: Box::new(settings),
-                            },
                             SettingsCategory::Language => Screen::SettingsChoice {
                                 kind: ChoiceKind::Language,
                                 selected: i18n::language_index(),
@@ -3824,7 +3870,6 @@ fn main() {
             if let Screen::SettingsBackups {
                 selected,
                 backups,
-                status,
                 ..
             } = &mut screen
             {
@@ -3832,21 +3877,13 @@ fn main() {
                     Action::Up | Action::Down => {
                         *selected = list_step(
                             *selected,
-                            backups.len() + 1,
+                            backups.len(),
                             matches!(action, Action::Down),
                         );
-                        *status = None;
                         return Ok(());
                     }
                     Action::Primary => {
-                        if *selected == 0 {
-                            let b = backend.as_mut().ok_or("collection unavailable")?;
-                            let ms = b.collection_modified_ms().unwrap_or(current_ms);
-                            let entry = backup::create_from_backend(b, ms, None)?;
-                            *backups = backup::list();
-                            *status = Some(i18n::format("Backup created: {0}", &[&entry.label]));
-                            event(&format!("BACKUP_CREATED {}", entry.filename));
-                        } else if let Some(entry) = backups.get(*selected - 1).cloned() {
+                        if let Some(entry) = backups.get(*selected).cloned() {
                             let old = std::mem::replace(&mut screen, Screen::Decks);
                             screen = Screen::BackupConfirm {
                                 entry,
@@ -3865,29 +3902,85 @@ fn main() {
                 _ => None,
             };
             if let Some(entry) = restore_entry {
-                if let Some(active) = media_job.take() {
+                let media = media_job.take();
+                if let Some(active) = &media {
                     active.cancel();
                 }
                 prefetch.stop();
+                let _ = Ui::take_requested_image();
+                Ui::media_prefetch_clear();
+                Ui::audio_prefetch_clear();
+                Ui::anim_close_all();
                 Ui::audio_stop();
-                top_card.invalidate();
-                if let Some(active) = backend.take() {
-                    active.close()?;
-                }
-                if let Err(error) = backup::restore_file(&entry.path, std::path::Path::new(backend::PATH)) {
-                    backend = Backend::open_with_progress(progress.clone()).ok();
-                    return Err(error.into());
-                }
-                let mut reopened = match Backend::open_with_progress(progress.clone()) {
-                    Ok(b) => b,
-                    Err(error) => {
-                        screen = Screen::Error(user_error(error.as_ref()));
+                top_card = RichTextLayout::default();
+                let restored = std::thread::scope(|scope| -> Result<_, String> {
+                    let restore = || -> backend::Result<_> {
+                        drop(media);
+                        if let Some(active) = backend.as_ref() {
+                            active.checkpoint()?;
+                        }
+                        if let Some(active) = backend.take() {
+                            active.close()?;
+                        }
+                        backup::restore_file(&entry.path, std::path::Path::new(backend::PATH))?;
+                        let mut reopened = Backend::open_with_progress(progress.clone())?;
+                        let tree = reopened.deck_tree()?;
+                        Ok((reopened, tree))
+                    };
+                    let worker = std::thread::Builder::new()
+                        .name("restore".into())
+                        .stack_size(1024 * 1024)
+                        .spawn_scoped(scope, || {
+                            Ui::lower_worker_priority();
+                            restore().map_err(|error| user_error(error.as_ref()))
+                        })
+                        .map_err(|error| error.to_string())?;
+                    while !worker.is_finished() && apt.main_loop() {
+                        hid.scan_input();
+                        Ui::frame_begin();
+                        Ui::target_top(current_theme().bg_top);
+                        header(400.0, tr("Restore from backup"));
+                        Ui::draw_text_centered(200.0, 98.0, 0.5, current_theme().text, &entry.label);
+                        Ui::target_bottom(current_theme().bg_bottom);
+                        let phase = (started.elapsed().as_millis() / 120 % 8) as usize;
+                        for index in 0..8 {
+                            let color = if index == phase { current_theme().new } else { current_theme().border };
+                            Ui::draw_rect(110.0 + index as f32 * 13.0, 115.0, 8.0, 8.0, color);
+                        }
+                        Ui::frame_end();
+                        frame += 1;
+                        let now = Instant::now();
+                        longest_frame = longest_frame.max(now.duration_since(previous_frame));
+                        previous_frame = now;
+                        if frame % 16 == 0 {
+                            sampled_heap_peak = sampled_heap_peak.max(anki_3ds_sqlite_vfs::heap_used());
+                        }
+                    }
+                    worker.join().map_err(|_| tr("Restore failed").to_owned())?
+                });
+                let (mut reopened, tree) = match restored {
+                    Ok(result) => result,
+                    Err(detail) => {
+                        if backend.is_none() && std::path::Path::new(backend::PATH).try_exists()? {
+                            backend = Backend::open_with_progress(progress.clone()).ok();
+                        }
+                        event(&format!("BACKUP_RESTORE_ERROR {detail}"));
+                        screen = Screen::Info {
+                            title: tr("Restore failed").into(),
+                            text: tr("Could not restore this backup. Try another backup.").into(),
+                            previous: Box::new(if backend.is_some() { Screen::Decks } else {
+                                Screen::Error(tr("Collection unavailable").into())
+                            }),
+                        };
                         return Ok(());
                     }
                 };
                 current_ms = reopened.collection_modified_ms().unwrap_or(0);
                 let _ = i18n::save_backup_stamp(current_ms);
-                root = reopened.deck_tree()?;
+                synced_ms = 0;
+                let _ = i18n::save_sync_stamp(0);
+                media_result = None;
+                root = tree;
                 collapsed.clear();
                 decks.clear();
                 collect_deck_items(&root, &collapsed, &mut decks);
@@ -4470,6 +4563,23 @@ fn main() {
                         query,
                     )?);
                     card_scroll = 0;
+                }
+                Action::RestoreBackup => {
+                    let backups = backup::list();
+                    let previous = Box::new(std::mem::replace(&mut screen, Screen::Decks));
+                    screen = Screen::SettingsBackups { selected: 0, backups, previous };
+                }
+                Action::CreateBackup => {
+                    let b = backend.as_mut().ok_or("collection unavailable")?;
+                    let ms = b.collection_modified_ms()?;
+                    let entry = backup::create_from_backend(b, ms, None)?;
+                    event(&format!("BACKUP_CREATED {}", entry.filename));
+                    let previous = Box::new(std::mem::replace(&mut screen, Screen::Decks));
+                    screen = Screen::Info {
+                        title: tr("Backups").into(),
+                        text: i18n::format("Backup created: {0}", &[&entry.label]),
+                        previous,
+                    };
                 }
                 Action::Restore => {
                     let target = match &screen {
@@ -5374,6 +5484,17 @@ fn main() {
             }
         }
         if card_changed || media_refreshed_now {
+            image_paths.clear();
+            let media = match &screen {
+                Screen::Question { card, .. } => &card.question_media[..],
+                Screen::Answer { card, .. } => &card.answer_media[..],
+                _ => &[],
+            };
+            if let Some(active) = &backend {
+                image_paths.extend(media.iter()
+                    .filter(|item| item.kind == backend::MediaKind::Image && active.media_exists(&item.filename))
+                    .map(|item| active.media_path(&item.filename)));
+            }
             card_media_pending = match (&screen, backend.as_ref()) {
                 (Screen::Question { card, .. }, Some(active_backend)) => {
                     active_backend.card_media_missing(card, false)
@@ -5384,6 +5505,7 @@ fn main() {
                 _ => false,
             };
         }
+        prefetch.poll();
         if review_card.map(|entry| entry.0) != last_review_card.map(|entry| entry.0) {
             // New card (or left review): drop the typed answer, open hints,
             // media selection and cached reveal HTML, and release animation
@@ -5393,6 +5515,7 @@ fn main() {
             Ui::anim_close_all();
         }
         if card_changed {
+            review.media_ready = false;
             last_review_card = review_card;
         }
         if let Some((id, answer)) = review_card {
@@ -5667,16 +5790,6 @@ fn main() {
             }
             Screen::Question { card, .. } | Screen::Answer { card, .. } => {
                 let answer = matches!(screen, Screen::Answer { .. });
-                let owned_html = if !answer && card.type_answer.is_some() {
-                    // Show the input box where the `[[type:...]]`
-                    // placeholder was so it never leaks onto the card.
-                    Some(backend::fill_type_answer(
-                        &card.question_html,
-                        "<input id=typeans>",
-                    ))
-                } else {
-                    None
-                };
                 let html = if answer {
                     match &review.revealed {
                         Some(revealed) if revealed.card_id == card.id => revealed.answer.as_str(),
@@ -5686,40 +5799,20 @@ fn main() {
                             .unwrap_or(&card.answer_html),
                     }
                 } else {
-                    owned_html.as_deref().unwrap_or(card.question_html.as_str())
+                    card.question_html.as_str()
                 };
-                let media = if answer {
-                    &card.answer_media
-                } else {
-                    &card.question_media
-                };
-                let images: Vec<String> = media
-                    .iter()
-                    .filter(|item| item.kind == backend::MediaKind::Image)
-                    .filter(|item| {
-                        backend
-                            .as_ref()
-                            .is_some_and(|active| active.media_exists(&item.filename))
-                    })
-                    .map(|item| {
-                        backend
-                            .as_ref()
-                            .map(|active| active.media_path(&item.filename))
-                            .unwrap_or_else(|| item.path())
-                    })
-                    .collect();
                 top_card.set_text(
                     html,
                     &card.css,
                     theme::is_dark(),
-                    &images,
+                    &image_paths,
                     CARD_WIDTH,
                     i18n::font_scale_factor(),
-                    &review.hints_set(),
+                    &review.hints_open,
                     review.typed.as_deref().unwrap_or(""),
                     media_running_now,
                 );
-                if !review.media_ready {
+                if !review.media_ready && !top_card.parsing() {
                     // Adopt the autoplay policy once per card: animated
                     // images loop on their own, video starts only with an
                     // autoplay attribute or the matching setting.
@@ -5956,7 +6049,6 @@ fn main() {
             Screen::SettingsBackups {
                 selected,
                 backups,
-                status,
                 ..
             } => {
                 Ui::fit_text(
@@ -5967,40 +6059,17 @@ fn main() {
                     current_theme().text,
                     tr("Backups"),
                 );
-                let subtitle = if let Some(text) = status.as_deref() {
-                    text.to_owned()
-                } else if *selected == 0 {
-                    tr("Create a backup or select one to restore.").to_owned()
-                } else if let Some(entry) = backups.get(*selected - 1) {
-                    i18n::format("Backup: {0}", &[&entry.label])
-                } else {
-                    String::new()
-                };
-                Ui::fit_text(
-                    200.0,
-                    78.0,
-                    0.48,
-                    360.0,
-                    current_theme().text_muted,
-                    &subtitle,
+                let subtitle = backups.get(*selected).map_or_else(
+                    || tr("No backups saved yet.").to_owned(),
+                    |entry| i18n::format("Backup: {0}", &[&entry.label]),
                 );
-                Ui::draw_text_centered(
-                    200.0,
-                    128.0,
-                    0.44,
-                    current_theme().text_faint,
-                    if backups.is_empty() {
-                        tr("No backups saved yet.")
-                    } else {
-                        tr("A creates or restores. B returns.")
-                    },
-                );
+                Ui::fit_text(200.0, 78.0, 0.48, 360.0, current_theme().text_muted, &subtitle);
             }
             Screen::BackupConfirm { entry, .. } => {
                 header(400.0, tr("Restore backup"));
                 top_layout.draw(
                     &i18n::format(
-                        "Replace the current collection with backup {0}? Unsynced changes since this backup will be lost.",
+                        "Restore backup {0}? All local collection changes made since this backup will be lost.",
                         &[&entry.label],
                     ),
                     360.0,
@@ -6589,17 +6658,13 @@ fn main() {
             Screen::SettingsBackups {
                 selected, backups, ..
             } => {
-                header(320.0, tr("Backups"));
-                let length = backups.len() + 1;
+                header(320.0, tr("Restore from backup"));
+                let length = backups.len();
                 let start = list_start(*selected, length);
                 for index in start..(start + SETTINGS_VISIBLE_ROWS).min(length) {
                     let (x, y) = settings_tile(index - start);
                     let style = if index == *selected { 0 } else { 6 };
-                    let text = if index == 0 {
-                        tr("Create backup now").to_owned()
-                    } else {
-                        backups[index - 1].row_label()
-                    };
+                    let text = backups[index].row_label();
                     let label = Ui::ellipsize(&text, 0.50, SETTINGS_TILE_W - 12.0);
                     Ui::draw_button(
                         x,
@@ -6669,6 +6734,7 @@ fn main() {
             }
             Screen::Error(_) => {
                 header(320.0, tr("Error"));
+                button(32.0, 150.0, 256.0, tr("Restore from backup"), None, 6);
                 Ui::draw_text_centered(160.0, 90.0, 0.50, current_theme().text, tr("Retry [A]"));
                 Ui::draw_text_centered(160.0, 120.0, 0.50, current_theme().text, tr("START: Exit"));
             }
@@ -6704,6 +6770,7 @@ fn main() {
             backend = done.backend;
         }
     }
+    event(&format!("PERF new_3ds={} frames={frame} elapsed_ms={} longest_frame_ms={} sampled_heap_peak_bytes={sampled_heap_peak} review_frames={review_frames} review_frames_over_50ms={review_frames_over_50ms} longest_review_frame_ms={}", anki::is_new_3ds(), started.elapsed().as_millis(), longest_frame.as_millis(), longest_review_frame.as_millis()));
     drop(update_job);
     drop(clock_job);
     drop(media_job.take());

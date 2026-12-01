@@ -16,6 +16,12 @@
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "stb_truetype.h"
 
+#include "media_limits.h"
+
+static bool s_new_3ds;
+#define STBI_MALLOC(n) ((size_t)(n) <= (s_new_3ds ? 24u : 6u) * 1024 * 1024 ? malloc(n) : NULL)
+#define STBI_REALLOC(p,n) ((size_t)(n) <= (s_new_3ds ? 24u : 6u) * 1024 * 1024 ? realloc(p,n) : NULL)
+#define STBI_FREE(p) free(p)
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_THREAD_LOCALS
 #define STBI_ONLY_PNG
@@ -31,11 +37,7 @@
 #include <opus/opusfile.h>
 #include <tremor/ivorbisfile.h>
 
-#define MEDIA_IMAGE_SLOTS 8
 #define MEDIA_PATH_MAX 512
-#define MEDIA_IMAGE_MAX 256
-#define MEDIA_FILE_MAX (8u * 1024u * 1024u)
-#define MEDIA_PIXEL_MAX (4u * 1024u * 1024u)
 #define MEDIA_SVG_MAX (2u * 1024u * 1024u)
 #define MEDIA_MISSING_SLOTS 24
 
@@ -43,8 +45,7 @@
 #define DR_MP3_NO_SIMD
 #include "dr_mp3.h"
 
-#define AUDIO_PCM_BYTES (1024 * 1024)
-#define AUDIO_PREFETCH_PCM_BYTES (256 * 1024)
+#define AUDIO_PREFETCH_PCM_BYTES ((s_new_3ds ? 256 : 128) * 1024)
 #define AUDIO_CHANNEL 0
 #define SFX_PCM_BYTES (64 * 1024)
 #define SFX_CHANNEL 1
@@ -52,8 +53,6 @@
 // Glyphs are rasterized at their on-screen size. This atlas replaces the
 // console's low-resolution system glyph sheet and can be refreshed without
 // bundling a very large .bcfnt file.
-#define CARD_ATLAS_W 1024
-#define CARD_ATLAS_H 1024
 #define CARD_GLYPH_CACHE_MAX 4096
 // The existing layout was tuned against a roughly 30px system font.
 #define CARD_FONT_EM_PX 30.0f
@@ -128,7 +127,7 @@ static bool s_font_loaded = false;
 static bool s_fallback_loaded = false;
 static C3D_Tex s_card_atlas_tex;
 static bool s_card_atlas_ready = false;
-static uint8_t s_card_atlas[CARD_ATLAS_W * CARD_ATLAS_H * 4];
+
 static CardGlyph s_glyphs[CARD_GLYPH_CACHE_MAX];
 static int s_glyph_count = 0;
 static int s_atlas_x = 0;
@@ -230,7 +229,7 @@ typedef struct {
 } PixelCapture;
 
 void ui_media_reset(void) {
-    for (int i = 0; i < MEDIA_IMAGE_SLOTS; i++) {
+    for (int i = 0; i < MEDIA_IMAGE_LIMIT; i++) {
         if (s_media_images[i].ready) {
             C3D_TexDelete(&s_media_images[i].tex);
             s_media_images[i].ready = false;
@@ -590,7 +589,6 @@ static bool decode_media_data(
     }
 }
 
-#define MEDIA_PREFETCH_SLOTS 2
 
 typedef struct {
     char path[MEDIA_PATH_MAX];
@@ -604,13 +602,13 @@ static MediaPrefetch s_prefetch[MEDIA_PREFETCH_SLOTS];
 static uint64_t s_prefetch_clock;
 
 static int media_image_slot(void) {
-    for (int i = 0; i < MEDIA_IMAGE_SLOTS; i++) {
+    for (int i = 0; i < MEDIA_IMAGE_LIMIT; i++) {
         if (!s_media_images[i].ready) {
             return i;
         }
     }
     int slot = 0;
-    for (int i = 1; i < MEDIA_IMAGE_SLOTS; i++) {
+    for (int i = 1; i < MEDIA_IMAGE_LIMIT; i++) {
         if (s_media_images[i].used < s_media_images[slot].used) slot = i;
     }
     C3D_TexDelete(&s_media_images[slot].tex);
@@ -619,7 +617,7 @@ static int media_image_slot(void) {
 }
 
 void ui_media_prefetch_clear(void) {
-    for (int i = 0; i < MEDIA_PREFETCH_SLOTS; i++) {
+    for (int i = 0; i < MEDIA_PREFETCH_LIMIT; i++) {
         free(s_prefetch[i].pixels);
         s_prefetch[i].pixels = NULL;
         s_prefetch[i].path[0] = '\0';
@@ -630,14 +628,14 @@ void ui_media_prefetch_clear(void) {
 }
 
 bool ui_media_prefetch(const char* path) {
-    if (!path || !path[0]) return false;
-    for (int i = 0; i < MEDIA_IMAGE_SLOTS; i++) {
+    if (!path || !path[0] || media_missing(path)) return false;
+    for (int i = 0; i < MEDIA_IMAGE_LIMIT; i++) {
         if (s_media_images[i].ready && strcmp(s_media_images[i].path, path) == 0) {
             return true;
         }
     }
     int hit = -1;
-    for (int i = 0; i < MEDIA_PREFETCH_SLOTS; i++) {
+    for (int i = 0; i < MEDIA_PREFETCH_LIMIT; i++) {
         if (s_prefetch[i].pixels && strcmp(s_prefetch[i].path, path) == 0) {
             hit = i;
             break;
@@ -649,17 +647,21 @@ bool ui_media_prefetch(const char* path) {
     }
     size_t size = 0;
     uint8_t* data = read_media_file(path, &size);
-    if (!data) return false;
+    if (!data) {
+        media_mark_missing(path);
+        return false;
+    }
     PixelCapture capture = {0};
     int width = 0, height = 0;
     bool ok = decode_media_data(NULL, &capture, data, size, &width, &height);
     free(data);
     if (!ok || !capture.pixels) {
+        media_mark_missing(path);
         free(capture.pixels);
         return false;
     }
     int slot = -1;
-    for (int i = 0; i < MEDIA_PREFETCH_SLOTS; i++) {
+    for (int i = 0; i < MEDIA_PREFETCH_LIMIT; i++) {
         if (!s_prefetch[i].pixels) {
             slot = i;
             break;
@@ -667,7 +669,7 @@ bool ui_media_prefetch(const char* path) {
     }
     if (slot < 0) {
         slot = 0;
-        for (int i = 1; i < MEDIA_PREFETCH_SLOTS; i++) {
+        for (int i = 1; i < MEDIA_PREFETCH_LIMIT; i++) {
             if (s_prefetch[i].used < s_prefetch[slot].used) slot = i;
         }
         free(s_prefetch[slot].pixels);
@@ -682,7 +684,7 @@ bool ui_media_prefetch(const char* path) {
 
 int ui_media_image(const char* path, int* out_width, int* out_height) {
     if (!path || !path[0]) return -1;
-    for (int i = 0; i < MEDIA_IMAGE_SLOTS; i++) {
+    for (int i = 0; i < MEDIA_IMAGE_LIMIT; i++) {
         if (s_media_images[i].ready && strcmp(s_media_images[i].path, path) == 0) {
             s_media_images[i].used = ++s_media_clock;
             if (out_width) *out_width = s_media_images[i].image_w;
@@ -690,7 +692,7 @@ int ui_media_image(const char* path, int* out_width, int* out_height) {
             return i;
         }
     }
-    for (int i = 0; i < MEDIA_PREFETCH_SLOTS; i++) {
+    for (int i = 0; i < MEDIA_PREFETCH_LIMIT; i++) {
         if (s_prefetch[i].pixels && strcmp(s_prefetch[i].path, path) == 0) {
             int slot = media_image_slot();
             MediaImage* image = &s_media_images[slot];
@@ -724,6 +726,7 @@ int ui_media_image(const char* path, int* out_width, int* out_height) {
         }
     }
     if (media_missing(path)) return -1;
+    if (!s_new_3ds) return -2;
     int slot = media_image_slot();
 
     size_t size = 0;
@@ -785,10 +788,7 @@ void ui_media_draw(int id, float x, float y, float w, float h) {
 // the newly-selected frame is (re)decoded per tick, and textures upload once
 // per frame change.
 
-#define UI_ANIM_SLOTS 4
 #define UI_ANIM_MAX_DIM 256
-#define UI_ANIM_BUDGET (6u * 1024u * 1024u)
-#define UI_ANIM_AVI_MAX (8u * 1024u * 1024u)
 #define UI_ANIM_AVI_FRAMES_MAX 600
 
 typedef struct {
@@ -834,11 +834,11 @@ static void anim_close_slot(UiAnim* anim) {
 }
 
 void ui_anim_close_all(void) {
-    for (int i = 0; i < UI_ANIM_SLOTS; i++) anim_close_slot(&s_anims[i]);
+    for (int i = 0; i < UI_ANIM_LIMIT; i++) anim_close_slot(&s_anims[i]);
 }
 
 static int anim_free_slot(void) {
-    for (int i = 0; i < UI_ANIM_SLOTS; i++) {
+    for (int i = 0; i < UI_ANIM_LIMIT; i++) {
         if (!s_anims[i].used) return i;
     }
     return -1;
@@ -1292,7 +1292,7 @@ static int anim_open_avi(UiAnim* anim, uint8_t* data, size_t size) {
 
 int ui_anim_open(const char* path, int* w, int* h, int* frame_count) {
     if (!path || !path[0]) return -1;
-    for (int i = 0; i < UI_ANIM_SLOTS; i++) {
+    for (int i = 0; i < UI_ANIM_LIMIT; i++) {
         if (s_anims[i].used && strcmp(s_anims[i].path, path) == 0) {
             if (w) *w = s_anims[i].width;
             if (h) *h = s_anims[i].height;
@@ -2028,7 +2028,7 @@ static int card_font_px(float scale) {
 }
 
 static void reset_card_atlas(void) {
-    memset(s_card_atlas, 0, sizeof(s_card_atlas));
+    if (s_card_atlas_ready) memset(s_card_atlas_tex.data, 0, s_card_atlas_tex.size);
     s_glyph_count = 0;
     s_atlas_x = 0;
     s_atlas_y = 0;
@@ -2141,7 +2141,7 @@ static CardGlyph* ensure_glyph(uint32_t codepoint, int px) {
             const unsigned char* src = bitmap + (size_t)row * width;
             for (int col = 0; col < width; col++) {
                 uint8_t alpha = src[col];
-                uint8_t* dst = s_card_atlas + swizzled_offset(
+                uint8_t* dst = (uint8_t*)s_card_atlas_tex.data + swizzled_offset(
                     glyph_entry->atlas_x + col, glyph_entry->atlas_y + row);
                 // 3DS RGBA8 textures are stored in ABGR byte order.
                 dst[0] = alpha;
@@ -2165,7 +2165,6 @@ static CardGlyph* ensure_glyph(uint32_t codepoint, int px) {
 
 static void commit_card_atlas(void) {
     if (!s_card_atlas_ready || !s_atlas_dirty) return;
-    C3D_TexUpload(&s_card_atlas_tex, s_card_atlas);
     C3D_TexFlush(&s_card_atlas_tex);
     s_atlas_dirty = false;
 }
@@ -2195,10 +2194,21 @@ void ui_reset_card_text(void) {
     reset_card_atlas();
 }
 
-bool ui_init(const void* font_data, size_t font_size, const void* fallback_data, size_t fallback_size) {
+void ui_lower_worker_priority(void) {
+    int32_t priority;
+    if (R_SUCCEEDED(svcGetThreadPriority(&priority, CUR_THREAD_HANDLE)) && priority < 0x3f)
+        svcSetThreadPriority(CUR_THREAD_HANDLE, priority + 1);
+}
+
+int ui_media_image_limit(void) {
+    return MEDIA_IMAGE_LIMIT;
+}
+
+bool ui_init(const void* font_data, size_t font_size, const void* fallback_data, size_t fallback_size, bool new_3ds) {
     if (s_initialized) return true;
 
-    osSetSpeedupEnable(true);
+    s_new_3ds = new_3ds;
+    if (new_3ds) osSetSpeedupEnable(true);
     if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) {
         return false;
     }

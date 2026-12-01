@@ -23,6 +23,23 @@ use crate::prelude::*;
 const BACKUP_FORMAT_STRING: &str = "backup-%Y-%m-%d-%H.%M.%S.colpkg";
 
 impl Collection {
+    pub fn prepare_restored_backup(path: &Path) -> Result<()> {
+        let db = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        db.pragma_update(None, "locking_mode", "exclusive")?;
+        db.query_row("select ver from col", [], |row| row.get::<_, i64>(0))?;
+        drop(db);
+        let mut col = crate::collection::CollectionBuilder::new(path)
+            .set_check_integrity(true)
+            .build()?;
+        col.set_schema_modified()?;
+        col.set_modified()?;
+        col.storage.checkpoint()?;
+        col.close(None)
+    }
+
     /// Create a backup if enough time has elapsed, or if forced.
     /// Returns a handle that can be awaited if a backup was created.
     pub fn maybe_backup(
@@ -388,5 +405,23 @@ mod test {
         let obsolete_backups =
             BackupFilter::new(today, limits).obsolete_backups(backups.into_iter());
         assert_eq!(obsolete_backups, expected);
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    #[test]
+    fn restore_rejects_unrelated_databases_without_creating_a_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("backup.anki2");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute("create table unrelated (value text)", [])
+            .unwrap();
+        drop(db);
+        let before = std::fs::read(&path).unwrap();
+        assert!(Collection::prepare_restored_backup(&path).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), before);
     }
 }

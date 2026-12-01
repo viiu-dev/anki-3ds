@@ -62,3 +62,15 @@ use std::sync::LazyLock;
 
 pub(crate) static PYTHON_UNIT_TESTS: LazyLock<bool> =
     LazyLock::new(|| env::var("ANKI_TEST_MODE").is_ok());
+
+#[cfg(target_os = "horizon")]
+pub fn is_new_3ds() -> bool {
+    static NEW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NEW.get_or_init(|| {
+        unsafe extern "C" {
+            fn APT_CheckNew3DS(out: *mut bool) -> i32;
+        }
+        let mut new = false;
+        unsafe { APT_CheckNew3DS(&mut new) >= 0 && new }
+    })
+}

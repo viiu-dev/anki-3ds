@@ -75,8 +75,9 @@ impl MediaSync {
             .name("media-sync".into())
             .stack_size(384 * 1024)
             .spawn(move || {
+                super::ui::Ui::lower_worker_priority();
                 let config = move || MediaSyncConfig {
-                    max_connections: connections,
+                    max_connections: if anki::is_new_3ds() { connections } else { 1 },
                     priority: Some(thread_priority.clone()),
                     changed: Some(thread_changed.clone()),
                     paused: Some(thread_paused.clone()),

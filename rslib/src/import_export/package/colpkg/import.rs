@@ -18,7 +18,6 @@ use zip::ZipArchive;
 use zstd::stream::copy_decode;
 
 use super::super::meta::MetaExt;
-use crate::collection::CollectionBuilder;
 use crate::import_export::package::media::extract_media_entries;
 use crate::import_export::package::media::SafeMediaEntry;
 use crate::import_export::package::Meta;
@@ -61,21 +60,9 @@ pub fn import_colpkg(
 }
 
 fn check_collection_and_mod_schema(col_path: &Path) -> Result<()> {
-    CollectionBuilder::new(col_path)
-        .build()
-        .ok()
-        .and_then(|mut col| {
-            col.set_schema_modified().ok()?;
-            col.set_modified().ok()?;
-            col.storage
-                .db
-                .pragma_query_value(None, "integrity_check", |row| row.get::<_, String>(0))
-                .ok()
-        })
-        .and_then(|s| (s == "ok").then_some(()))
-        .ok_or(AnkiError::ImportError {
-            source: ImportError::Corrupt,
-        })
+    Collection::prepare_restored_backup(col_path).map_err(|_| AnkiError::ImportError {
+        source: ImportError::Corrupt,
+    })
 }
 
 fn restore_media(

@@ -305,12 +305,9 @@ impl Backend {
                         Some(cached) => cached,
                         None => {
                             let index = anki::media::files::MediaNameIndex::new();
-                            match manager.known_file_names() {
-                                Ok(names) => {
-                                    super::event(&format!("MEDIA_INDEX_SEEDED {}", names.len()));
-                                    for name in names {
-                                        index.insert(&name, false);
-                                    }
+                            match manager.for_each_file_name(|name| index.insert(name, false)) {
+                                Ok(()) => {
+                                    super::event(&format!("MEDIA_INDEX_SEEDED {}", index.len()));
                                 }
                                 Err(error) => {
                                     super::event(&format!(
@@ -659,6 +656,9 @@ impl Backend {
             queued_card.note_id,
             queued_card.template_idx,
         );
+        if type_answer.is_some() {
+            question_html = fill_type_answer(&question_html, "<input id=typeans>");
+        }
         let cloze_answer_html = super::review_text::mark_clozes(&answer_html_full);
         let answer_html = self.answer_html(&answer_html_full);
         let intervals = SchedulerService::describe_next_states(
@@ -1246,10 +1246,7 @@ impl Backend {
     }
 
     pub fn checkpoint(&self) -> Result<()> {
-        self.collection
-            .storage
-            .db()
-            .execute_batch("pragma wal_checkpoint(truncate)")?;
+        self.collection.storage.checkpoint()?;
         Ok(())
     }
 

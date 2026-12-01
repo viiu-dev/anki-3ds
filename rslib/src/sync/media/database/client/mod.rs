@@ -189,14 +189,16 @@ delete from media where fname=?",
     }
 
     /// All filenames the media database knows about, in registration order.
-    pub(crate) fn file_names(&self) -> error::Result<Vec<String>> {
+    pub(crate) fn for_each_file_name(&self, mut visit: impl FnMut(&str)) -> error::Result<()> {
         let mut stmt = self
             .db
             .prepare("select fname from media where csum is not null")?;
-        let names = stmt
-            .query_map([], |row| row.get(0))?
-            .collect::<std::result::Result<Vec<String>, rusqlite::Error>>()?;
-        Ok(names)
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(0)?;
+            visit(&name);
+        }
+        Ok(())
     }
 
     /// Returns all filenames and checksums, where the checksum is not null.

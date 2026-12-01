@@ -221,6 +221,11 @@ int anki_3ds_vfs_register(void) {
     if (!configured) {
         int rc = sqlite3_config(SQLITE_CONFIG_MUTEX, &mutexes);
         if (rc != SQLITE_OK) return rc;
+        rc = sqlite3_initialize();
+        if (rc != SQLITE_OK) return rc;
+        bool new_3ds = false;
+        if (R_FAILED(APT_CheckNew3DS(&new_3ds))) new_3ds = false;
+        sqlite3_soft_heap_limit64((new_3ds ? 16 : 6) * 1024 * 1024);
         configured = 1;
     }
     return sqlite3_initialize();

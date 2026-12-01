@@ -5,6 +5,7 @@
 #include <3ds.h>
 #include <curl/curl.h>
 #include <malloc.h>
+#include <mbedtls/ssl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -15,7 +16,6 @@
 
 #define CA_FILE "sdmc:/3ds/anki-3ds/cacert.pem"
 #define MAX_RESPONSE_BYTES (16u * 1024u * 1024u)
-#define IO_BUFFER_BYTES (64u * 1024u)
 #define DNS_CACHE_MS (5u * 60u * 1000u)
 #define HTTPS_SLOT_COUNT 5
 
@@ -23,6 +23,7 @@ struct ResponseBuffer {
     uint8_t *data;
     size_t size;
     size_t capacity;
+    size_t io_bytes;
     uint64_t deadline;
     uint32_t io_timeout_ms;
     bool timed_out;
@@ -37,6 +38,7 @@ struct ResponseBuffer {
 
 static CURL *g_easy[HTTPS_SLOT_COUNT];
 static CURLM *g_multi[HTTPS_SLOT_COUNT];
+static bool g_default_tls_records[HTTPS_SLOT_COUNT];
 
 typedef struct {
     char host[256];
@@ -73,6 +75,13 @@ int anki_3ds_wifi_connected(void) {
 int anki_3ds_random_bytes(uint8_t *out, size_t len) {
     if (!out || len == 0) return -1;
     return R_SUCCEEDED(PS_GenerateRandomBytes(out, len)) ? 0 : -1;
+}
+
+static CURLcode small_tls_records(CURL *curl, void *config, void *user) {
+    (void)curl;
+    (void)user;
+    return mbedtls_ssl_conf_max_frag_len(config, MBEDTLS_SSL_MAX_FRAG_LEN_4096) == 0
+        ? CURLE_OK : CURLE_SSL_CONNECT_ERROR;
 }
 
 static size_t header_cb(char *data, size_t size, size_t count, void *context) {
@@ -148,7 +157,7 @@ static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     if (bytes > MAX_RESPONSE_BYTES - buf->size) return 0;
     if (buf->size + bytes > buf->capacity) {
         size_t need = buf->size + bytes;            /* safe: bytes <= MAX - size */
-        size_t new_cap = buf->capacity ? buf->capacity : IO_BUFFER_BYTES;
+        size_t new_cap = buf->capacity ? buf->capacity : buf->io_bytes;
         if (buf->capacity == 0 && buf->content_length > 0
             && (uint64_t)buf->content_length <= MAX_RESPONSE_BYTES
             && (size_t)buf->content_length > new_cap) {
@@ -258,6 +267,7 @@ void anki_3ds_https_cleanup(void) {
 static int request_with_ip(
     int slot,
     bool is_get,
+    bool new_3ds,
     const char *host,
     const char *ip,
     const char *path,
@@ -363,6 +373,9 @@ static int request_with_ip(
     }
 
     struct ResponseBuffer rx_buf = {0};
+    rx_buf.io_bytes = new_3ds ? 64 * 1024 : 16 * 1024;
+    if (!new_3ds && !g_default_tls_records[slot])
+        curl_easy_setopt(easy, CURLOPT_SSL_CTX_FUNCTION, small_tls_records);
     rx_buf.options = options;
     rx_buf.resp = out_resp;
     rx_buf.content_length = -1;
@@ -433,8 +446,8 @@ static int request_with_ip(
     curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS, (long)connect_timeout_ms);
     curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, 0L);
     curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(easy, CURLOPT_BUFFERSIZE, (long)IO_BUFFER_BYTES);
-    curl_easy_setopt(easy, CURLOPT_UPLOAD_BUFFERSIZE, (long)IO_BUFFER_BYTES);
+    curl_easy_setopt(easy, CURLOPT_BUFFERSIZE, (long)rx_buf.io_bytes);
+    curl_easy_setopt(easy, CURLOPT_UPLOAD_BUFFERSIZE, (long)rx_buf.io_bytes);
     curl_easy_setopt(easy, CURLOPT_TCP_NODELAY, 1L);
     curl_easy_setopt(easy, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(easy, CURLOPT_TCP_KEEPIDLE, 30L);
@@ -621,6 +634,8 @@ static int https_request_internal(
         return -2;
     }
 
+    bool new_3ds = false;
+    if (R_FAILED(APT_CheckNew3DS(&new_3ds))) new_3ds = false;
     int result = 0;
     const uint32_t backoff_ms[] = {0, 250, 750, 1500};
     int max_attempts = is_get ? 2 : 4;
@@ -649,8 +664,12 @@ static int https_request_internal(
                 continue;
             dns_cache_store(slot, host, ip);
         }
-        result = request_with_ip(slot, is_get, host, ip, path, header_anki_sync, accept_header,
+        result = request_with_ip(slot, is_get, new_3ds, host, ip, path, header_anki_sync, accept_header,
                                  body, body_len, timeout_ms, connect_timeout_ms, options, out_resp);
+        if (result == CURLE_SSL_CONNECT_ERROR && !new_3ds && !g_default_tls_records[slot]) {
+            g_default_tls_records[slot] = true;
+            continue;
+        }
         if (result == 0 || !is_transient(result) || out_resp->http_status != 0) break;
     }
     out_resp->total_ms = osGetTime() - started;

@@ -12,8 +12,10 @@ import shutil
 import sqlite3
 import ssl
 import subprocess
+import sys
 import threading
 import time
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -65,6 +67,13 @@ class TLSBoundary(BaseHTTPRequestHandler):
             with (self.server.evidence / "http.log").open("a") as log:
                 log.write(self.path + " delayed for cancellation\n")
             time.sleep(5)
+        if self.server.fault == "restore" and self.path.endswith("/downloadFiles"):
+            with (self.server.evidence / "http.log").open("a") as log:
+                log.write(self.path + " held for restore\n")
+            self.server.release_download.wait(timeout=60)
+            self.close_connection = True
+            upstream.close()
+            return
         if self.server.fault == "corrupt" and self.path.endswith("/download"):
             data = b"not a SQLite collection"
         self.send_response(response.status)
@@ -101,11 +110,29 @@ def database(path):
     return result
 
 
-def main():
+def seed_remote_media(out, fixture):
+    remote_media = out / "server/dev/media"
+    shutil.copytree(fixture, remote_media)
+    schema = ROOT / "rslib/src/sync/media/database/server/schema_v3.sql"
+    with sqlite3.connect(remote_media.parent / "media.db") as db:
+        db.executescript(schema.read_text())
+        for usn, source in enumerate(sorted(remote_media.iterdir()), 1):
+            data = source.read_bytes()
+            db.execute(
+                "insert into media values (?, ?, ?, ?, 0)",
+                (source.name, hashlib.sha1(data).digest(), len(data), usn),
+            )
+
+
+def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--label", default="upload")
+    parser.add_argument(
+        "--binary", type=Path, default=ROOT / "out/3ds/app/anki-3ds.3dsx"
+    )
     parser.add_argument("--keyboard", action="store_true")
     parser.add_argument("--empty", action="store_true")
+    parser.add_argument("--tls12-only", action="store_true")
     parser.add_argument("--auto-clock", action="store_true")
     parser.add_argument("--clock-delay", type=float, default=0)
     parser.add_argument("--full-choice-guard", action="store_true")
@@ -113,21 +140,33 @@ def main():
     parser.add_argument("--screenshots", action="store_true")
     parser.add_argument(
         "--fault",
-        choices=["interrupt", "cancel", "corrupt", "reject-cert", "wrong-host"],
+        choices=[
+            "interrupt",
+            "cancel",
+            "corrupt",
+            "reject-cert",
+            "wrong-host",
+            "restore",
+        ],
     )
     parser.add_argument(
         "--fixture", type=Path, default=ROOT / "out/3ds/app/fixture/prototype.anki2"
     )
     parser.add_argument("--remote-fixture", type=Path)
+    parser.add_argument("--media-fixture", type=Path)
     parser.add_argument("--expected-case")
     parser.add_argument("--utc-offset", type=int, default=0)
     parser.add_argument("--steps", default="SYNC,STUDY,STUDY,BACK,EXIT")
-    args = parser.parse_args()
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
     out = ROOT / "out/3ds/app-sync" / args.label
     if out.exists():
         raise SystemExit(f"Refusing to overwrite {out}")
     out.mkdir(parents=True)
-    shutil.copyfile(ROOT / "out/3ds/app/anki-3ds.3dsx", out / "tested.3dsx")
+    shutil.copyfile(args.binary, out / "tested.3dsx")
     existing = (
         subprocess.check_output(["pgrep", "-f", "^" + str(AZAHAR) + "( |$)"], text=True)
         if subprocess.run(
@@ -172,6 +211,8 @@ def main():
     sd.mkdir(parents=True)
     if not args.empty:
         shutil.copyfile(args.fixture, sd / "prototype.anki2")
+    if args.media_fixture:
+        seed_remote_media(out, args.media_fixture)
     shutil.copyfile(
         ROOT / "out/3ds/https-sources/cacert.pem"
         if args.fault == "reject-cert"
@@ -188,6 +229,7 @@ def main():
             }
         )
     )
+    (sd / "settings.json").write_text(json.dumps({"quickstart_done": True}))
     (sd / "language.txt").write_text(args.language)
     if not args.auto_clock:
         (sd / "utc-offset-minutes.txt").write_text(f"{args.utc_offset}\n")
@@ -199,7 +241,7 @@ def main():
     )
     if args.remote_fixture:
         remote = out / "server/dev/collection.anki2"
-        remote.parent.mkdir(parents=True)
+        remote.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(args.remote_fixture, remote)
     serverenv = os.environ.copy()
     serverenv.update(
@@ -212,7 +254,11 @@ def main():
     env["TZ"] = "Europe/Madrid" if args.utc_offset == 120 else "UTC"
     for kind in ("DATA", "CONFIG", "CACHE"):
         env[f"XDG_{kind}_HOME"] = str(out / kind.lower())
-    with (out / "server.log").open("w") as sl, (out / "emulator.log").open("w") as el:
+    with (
+        (out / "server.log").open("w") as sl,
+        (out / "emulator.log").open("w") as el,
+        ExitStack() as instances,
+    ):
         server = subprocess.Popen(
             [str(ROOT / "target/debug/anki-sync-server")],
             env=serverenv,
@@ -223,9 +269,12 @@ def main():
         gateway.evidence = out
         gateway.fault = args.fault
         gateway.injected = False
+        gateway.release_download = threading.Event()
         gateway.clock_delay = args.clock_delay
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
+        if args.tls12_only:
+            context.maximum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(tls / "cert.pem", tls / "key.pem")
         gateway.socket = context.wrap_socket(gateway.socket, server_side=True)
         thread = threading.Thread(target=gateway.serve_forever, daemon=True)
@@ -235,39 +284,32 @@ def main():
             time.sleep(1)
             if server.poll() is not None:
                 raise RuntimeError((out / "server.log").read_text())
-            app = subprocess.Popen(
-                [
-                    "open",
-                    "-W",
-                    "-n",
-                    "-a",
-                    str(AZAHAR.parents[2]),
-                    *sum(
-                        (
-                            ["--env", f"{k}={env[k]}"]
-                            for k in (
-                                "XDG_DATA_HOME",
-                                "XDG_CONFIG_HOME",
-                                "XDG_CACHE_HOME",
-                                "TZ",
-                            )
-                        ),
-                        [],
-                    ),
-                    "--args",
-                    str(out / "tested.3dsx"),
-                ],
-                env=env,
-                stdout=el,
-                stderr=subprocess.STDOUT,
-            )
+            environment = [
+                f"{key}={env[key]}"
+                for key in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "TZ")
+            ]
+            if sys.platform == "linux":
+                from flatpak_azahar import launch
+
+                app = instances.enter_context(
+                    launch(out, out / "tested.3dsx", el, env["TZ"])
+                )
+            else:
+                command = ["open", "-W", "-n", "-a", str(AZAHAR.parents[2])]
+                for assignment in environment:
+                    command.extend(["--env", assignment])
+                command.extend(["--args", str(out / "tested.3dsx")])
+                app = subprocess.Popen(
+                    command,
+                    env=env,
+                    stdout=el,
+                    stderr=subprocess.STDOUT,
+                )
             deadline = time.monotonic() + 180
             rollback_checked = False
             captured = set()
             rpc = None
             if args.screenshots:
-                import sys
-
                 sys.path.insert(0, str(AZAHAR.parents[3] / "scripting"))
                 import AzaharRPC
 
@@ -278,6 +320,8 @@ def main():
                     if (sd / "prototype-events.txt").exists()
                     else ""
                 )
+                if "MEDIA_SYNC cancelled" in events:
+                    gateway.release_download.set()
                 if rpc:
                     for marker, name in [
                         ("DECKS screen", "decks"),
@@ -327,7 +371,7 @@ def main():
             else:
                 raise RuntimeError("App sync timed out")
         finally:
-            if app:
+            if app and sys.platform != "linux":
                 import signal
 
                 pids = subprocess.run(
@@ -350,6 +394,8 @@ def main():
                 except subprocess.TimeoutExpired:
                     app.kill()
                     app.wait()
+            instances.close()
+            gateway.release_download.set()
             gateway.shutdown()
             gateway.server_close()
             server.terminate()
@@ -430,6 +476,26 @@ def validate(args, out, sd, rollback_checked):
         print(f"PASS {args.label}: rejected operation; original collection preserved")
         return
     assert "SYNC_COMPLETE" in events, events
+    if args.fault == "restore":
+        assert (
+            events.index("MEDIA_SYNC_START")
+            < events.index("MEDIA_SYNC cancelled")
+            < events.index("BACKUP_VALIDATE")
+            < events.index("BACKUP_RESTORED")
+        ), events
+        assert "/msync/downloadFiles" in (out / "http.log").read_text()
+        backup = max((sd / "backups").glob("*.anki2"))
+        assert database(sd / "prototype.anki2") == database(backup)
+        print("PASS: restore joined active media sync before replacing the collection")
+        return
+    if args.media_fixture:
+        assert "MEDIA_SYNC done" in events, events
+        for source in (out / "server/dev/media").iterdir():
+            matches = list((sd / "prototype.media").rglob(source.name))
+            assert (
+                len(matches) == 1 and matches[0].read_bytes() == source.read_bytes()
+            ), source.name
+
     if args.fault in ("interrupt", "cancel"):
         assert "SYNC_ERROR" in events and events.index("SYNC_ERROR") < events.index(
             "SYNC_COMPLETE"

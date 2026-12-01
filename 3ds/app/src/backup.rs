@@ -75,7 +75,7 @@ fn format_timestamp(secs: i64) -> (String, String) {
 fn parse_filename(name: &str) -> Option<(String, i64)> {
     let stem = name.strip_prefix("backup-")?.strip_suffix(".anki2")?;
     let bytes = stem.as_bytes();
-    if bytes.len() != 19
+    if !stem.is_ascii() || bytes.len() != 19
         || bytes[4] != b'-'
         || bytes[7] != b'-'
         || bytes[10] != b'-'
@@ -193,14 +193,14 @@ pub fn create_from_backend(
     Ok(entry)
 }
 
-pub fn restore_file(backup_path: &Path, target: &Path) -> io::Result<()> {
+pub fn restore_file(backup_path: &Path, target: &Path) -> super::backend::Result<()> {
     let mut input = File::open(backup_path)?;
     let mut header = [0u8; 16];
     if input.read_exact(&mut header).is_err() || &header != b"SQLite format 3\0" {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid backup file",
-        ));
+        ).into());
     }
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let mut temp = anki_3ds_sync_transport::storage::tempfile(parent, ".restore-")?;
@@ -209,11 +209,15 @@ pub fn restore_file(backup_path: &Path, target: &Path) -> io::Result<()> {
     temp.as_file().sync_all()?;
     drop(input);
     let path = temp.into_temp_path();
-    let wal = PathBuf::from(format!("{}-wal", target.display()));
-    let shm = PathBuf::from(format!("{}-shm", target.display()));
-    let _ = fs::remove_file(wal);
-    let _ = fs::remove_file(shm);
-    if target.exists() {
+    super::event(&format!("BACKUP_VALIDATE {}", path.display()));
+    anki::collection::Collection::prepare_restored_backup(&path)?;
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", target.display()));
+        if sidecar.try_exists()? {
+            return Err(format!("SQLite sidecar still present: {}", sidecar.display()).into());
+        }
+    }
+    if target.try_exists()? {
         anki_3ds_sync_transport::storage::replace(&path, target)?;
     } else {
         fs::rename(&path, target)?;

@@ -24,7 +24,7 @@ p=s/'mbedtls-3.6.7/include/mbedtls/mbedtls_config.h'
 t=p.read_text()
 for name in ('MBEDTLS_NET_C','MBEDTLS_TIMING_C'):
     t=re.sub(r'^/*#define '+name+r'$','//#define '+name,t,flags=re.M)
-for name in ('MBEDTLS_ENTROPY_HARDWARE_ALT','MBEDTLS_NO_PLATFORM_ENTROPY','MBEDTLS_PLATFORM_MS_TIME_ALT'):
+for name in ('MBEDTLS_ENTROPY_HARDWARE_ALT','MBEDTLS_NO_PLATFORM_ENTROPY','MBEDTLS_PLATFORM_MS_TIME_ALT','MBEDTLS_SSL_VARIABLE_BUFFER_LENGTH'):
     t=re.sub(r'^/*#define '+name+r'$','#define '+name,t,flags=re.M)
 p.write_text(t)
 p=s/'curl-8.22.0/lib/curl_addrinfo.c';t=p.read_text()

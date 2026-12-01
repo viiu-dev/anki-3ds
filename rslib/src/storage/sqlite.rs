@@ -63,7 +63,11 @@ fn open_or_create_collection_db(path: &Path) -> Result<Connection> {
 
     db.pragma_update(None, "locking_mode", "exclusive")?;
     db.pragma_update(None, "page_size", 4096)?;
-    db.pragma_update(None, "cache_size", -40 * 1024)?;
+    #[cfg(target_os = "horizon")]
+    let cache_kib = if crate::is_new_3ds() { 8192 } else { 2048 };
+    #[cfg(not(target_os = "horizon"))]
+    let cache_kib = 40 * 1024;
+    db.pragma_update(None, "cache_size", -cache_kib)?;
     db.pragma_update(None, "legacy_file_format", false)?;
     db.pragma_update(None, "journal_mode", "wal")?;
     // Android has no /tmp folder, and fails in the default config.
@@ -560,7 +564,7 @@ impl SqliteStorage {
 
     /// Flush data from WAL file into DB, so the DB is safe to copy. Caller must
     /// not call this while there is an active transaction.
-    pub(crate) fn checkpoint(&self) -> Result<()> {
+    pub fn checkpoint(&self) -> Result<()> {
         if !self.db.is_autocommit() {
             return Err(AnkiError::db_error(
                 "active transaction",

@@ -325,6 +325,10 @@ impl MediaNameIndex {
             .unwrap_or(false)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn len(&self) -> usize {
         self.inner
             .read()
