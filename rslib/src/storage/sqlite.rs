@@ -63,13 +63,18 @@ fn open_or_create_collection_db(path: &Path) -> Result<Connection> {
 
     db.pragma_update(None, "locking_mode", "exclusive")?;
     db.pragma_update(None, "page_size", 4096)?;
+    #[cfg(target_os = "horizon")]
+    db.pragma_update(None, "cache_size", -2 * 1024)?;
+    #[cfg(not(target_os = "horizon"))]
     db.pragma_update(None, "cache_size", -40 * 1024)?;
     db.pragma_update(None, "legacy_file_format", false)?;
     db.pragma_update(None, "journal_mode", "wal")?;
-    // Android has no /tmp folder, and fails in the default config.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "horizon"))]
     db.pragma_update(None, "temp_store", &"memory")?;
 
+    #[cfg(target_os = "horizon")]
+    db.set_prepared_statement_cache_capacity(24);
+    #[cfg(not(target_os = "horizon"))]
     db.set_prepared_statement_cache_capacity(50);
 
     add_field_index_function(&db)?;

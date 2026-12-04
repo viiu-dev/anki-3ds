@@ -162,6 +162,7 @@ impl Job {
             .name("clock-setup".into())
             .stack_size(256 * 1024)
             .spawn(move || {
+                super::hw::lower_background_thread_priority(6);
                 let result = (|| {
                     let ps = Ps::new().map_err(|e| e.to_string())?;
                     let mut soc = NativeSoc::new().map_err(|e| e.to_string())?;

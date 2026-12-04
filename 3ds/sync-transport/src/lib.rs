@@ -8,6 +8,14 @@ pub mod soc;
 #[path = "../../app/src/auth_store.rs"]
 mod auth_store_tests;
 
+#[cfg(test)]
+#[path = "../../app/src/hw.rs"]
+mod hw_tests;
+
+#[cfg(test)]
+#[path = "../../app/src/update.rs"]
+mod update_tests;
+
 use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::ffi::CString;
@@ -66,19 +74,52 @@ use thiserror::Error;
 
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RESPONSE_BYTES_LOW: usize = 4 * 1024 * 1024;
+const MAX_DECOMPRESSED_BYTES_LOW: usize = 8 * 1024 * 1024;
+
+static LOW_MEMORY_MODE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_low_memory_mode(enabled: bool) {
+    LOW_MEMORY_MODE.store(enabled, Ordering::Release);
+    #[cfg(target_os = "horizon")]
+    unsafe {
+        anki_3ds_https_set_low_memory(i32::from(enabled));
+    }
+}
+
+pub fn max_response_bytes() -> usize {
+    if LOW_MEMORY_MODE.load(Ordering::Acquire) {
+        MAX_RESPONSE_BYTES_LOW
+    } else {
+        MAX_RESPONSE_BYTES
+    }
+}
+
+pub fn max_decompressed_bytes() -> usize {
+    if LOW_MEMORY_MODE.load(Ordering::Acquire) {
+        MAX_DECOMPRESSED_BYTES_LOW
+    } else {
+        MAX_DECOMPRESSED_BYTES
+    }
+}
 
 const ZSTD_LEVEL_3DS: i32 = 1;
-const ZSTD_WINDOW_LOG_3DS: u32 = 17; // 128 KiB window
+const ZSTD_WINDOW_LOG_3DS: u32 = 17;
 
 fn low_mem_encoder<W: std::io::Write>(
     w: W,
     pledged: Option<u64>,
 ) -> std::io::Result<zstd::Encoder<'static, W>> {
     use zstd::zstd_safe::CParameter;
+    let hash_chain = if LOW_MEMORY_MODE.load(Ordering::Acquire) {
+        14
+    } else {
+        15
+    };
     let mut enc = zstd::Encoder::new(w, ZSTD_LEVEL_3DS)?;
     enc.set_parameter(CParameter::WindowLog(ZSTD_WINDOW_LOG_3DS))?;
-    enc.set_parameter(CParameter::HashLog(15))?;
-    enc.set_parameter(CParameter::ChainLog(15))?;
+    enc.set_parameter(CParameter::HashLog(hash_chain))?;
+    enc.set_parameter(CParameter::ChainLog(hash_chain))?;
     enc.set_parameter(CParameter::Strategy(zstd::zstd_safe::Strategy::ZSTD_fast))?;
     enc.set_parameter(CParameter::NbWorkers(0))?;
     if let Some(n) = pledged {
@@ -89,7 +130,7 @@ fn low_mem_encoder<W: std::io::Write>(
 }
 
 fn compress_low_mem(data: &[u8]) -> std::io::Result<Vec<u8>> {
-    let cap = zstd::zstd_safe::compress_bound(data.len()).min(MAX_RESPONSE_BYTES);
+    let cap = zstd::zstd_safe::compress_bound(data.len()).min(max_response_bytes());
     let mut out = Vec::new();
     out.try_reserve_exact(cap)
         .map_err(|_| std::io::Error::other("out of memory reserving compression buffer"))?;
@@ -224,6 +265,8 @@ extern "C" {
     ) -> std::os::raw::c_int;
 
     fn anki_3ds_http_response_free(resp: *mut RawHttpResponse);
+    #[cfg(target_os = "horizon")]
+    fn anki_3ds_https_set_low_memory(enabled: std::os::raw::c_int);
 
     fn anki_3ds_https_global_init() -> std::os::raw::c_int;
 
@@ -416,7 +459,7 @@ impl NativeSyncClient {
                 "invalid HTTPS GET parameters".into(),
             ));
         }
-        let max_bytes = max_bytes.clamp(1024, MAX_RESPONSE_BYTES);
+        let max_bytes = max_bytes.clamp(1024, max_response_bytes());
         let c_host =
             CString::new(host).map_err(|e| SyncTransportError::Serialization(e.to_string()))?;
         let c_path =
@@ -632,7 +675,7 @@ impl NativeSyncClient {
             cancel: &self.cancel,
             progress,
             body: Vec::new(),
-            max_bytes: MAX_RESPONSE_BYTES,
+            max_bytes: max_response_bytes(),
             write_error: None,
         };
         let options = RequestOptions {
@@ -850,16 +893,19 @@ fn alloc_with_backoff(min_cap: usize, desired_cap: usize) -> Option<Vec<u8>> {
 
 fn decompress_zstd_body_if_needed(body: Vec<u8>) -> HttpResult<Vec<u8>> {
     if body.len() >= 4 && body[0..4] == [0x28, 0xb5, 0x2f, 0xfd] {
-        // Single-pass ZSTD_decompressDCtx (~150 KiB DCtx) instead of ZSTD_DStream,
-        // which tries to malloc a contiguous windowSize buffer (up to ~8.4 MiB)
-        // when streamed responses omit the pledged frame content size.
+        let max_decompressed = max_decompressed_bytes();
+        let window_log_max = if LOW_MEMORY_MODE.load(Ordering::Acquire) {
+            20
+        } else {
+            23
+        };
         let mut dctx = zstd::zstd_safe::DCtx::try_create().ok_or_else(|| {
             HttpError::new_without_source(
                 StatusCode::INSUFFICIENT_STORAGE,
                 "zstd context allocation failed",
             )
         })?;
-        dctx.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(23))
+        dctx.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(window_log_max))
             .map_err(|code| HttpError {
                 code: StatusCode::BAD_GATEWAY,
                 context: format!(
@@ -874,10 +920,10 @@ fn decompress_zstd_body_if_needed(body: Vec<u8>) -> HttpResult<Vec<u8>> {
             zstd::zstd_safe::get_frame_content_size(&body),
         ) {
             (Ok(frame_len), Ok(Some(known))) if frame_len == body.len() => {
-                if known > MAX_DECOMPRESSED_BYTES as u64 {
+                if known > max_decompressed as u64 {
                     return Err(HttpError::new_without_source(
                         StatusCode::PAYLOAD_TOO_LARGE,
-                        "decompressed sync response exceeds 16 MiB budget",
+                        "decompressed sync response exceeds memory budget",
                     ));
                 }
                 Some(known as usize)
@@ -891,7 +937,7 @@ fn decompress_zstd_body_if_needed(body: Vec<u8>) -> HttpResult<Vec<u8>> {
                 1,
                 body.len()
                     .saturating_mul(4)
-                    .clamp(4096, MAX_DECOMPRESSED_BYTES),
+                    .clamp(4096, max_decompressed),
             ),
         };
 
@@ -905,10 +951,10 @@ fn decompress_zstd_body_if_needed(body: Vec<u8>) -> HttpResult<Vec<u8>> {
 
             match dctx.decompress(&mut out, &body) {
                 Ok(written) => {
-                    if written > MAX_DECOMPRESSED_BYTES {
+                    if written > max_decompressed {
                         return Err(HttpError::new_without_source(
                             StatusCode::PAYLOAD_TOO_LARGE,
-                            "decompressed sync response exceeds 16 MiB budget",
+                            "decompressed sync response exceeds memory budget",
                         ));
                     }
                     if out.capacity() > written.saturating_add(65536) {
@@ -923,17 +969,17 @@ fn decompress_zstd_body_if_needed(body: Vec<u8>) -> HttpResult<Vec<u8>> {
                     {
                         let prev_cap = out.capacity();
                         drop(out);
-                        if prev_cap >= MAX_DECOMPRESSED_BYTES {
+                        if prev_cap >= max_decompressed {
                             return Err(HttpError::new_without_source(
                                 StatusCode::PAYLOAD_TOO_LARGE,
-                                "decompressed sync response exceeds 16 MiB budget",
+                                "decompressed sync response exceeds memory budget",
                             ));
                         }
                         min_cap = prev_cap + 1;
                         desired_cap = prev_cap
                             .saturating_mul(2)
                             .max(4096)
-                            .min(MAX_DECOMPRESSED_BYTES);
+                            .min(max_decompressed);
                         continue;
                     }
                     let status = if err_code

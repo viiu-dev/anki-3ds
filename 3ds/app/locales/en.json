@@ -390,5 +390,12 @@
     "Update available: {0}": "Update available: {0}",
     "Up to date (v{0})": "Up to date (v{0})",
     "Update check failed: {0}": "Update check failed: {0}",
-    "[Y] Dismiss": "[Y] Dismiss"
+    "[Y] Dismiss": "[Y] Dismiss",
+    "Restore from backup": "Restore from backup",
+    "Restore from backup [A]": "Restore from backup [A]",
+    "Restore from backup [Y]": "Restore from backup [Y]",
+    "A restores selected backup. B returns.": "A restores selected backup. B returns.",
+    "Restore failed": "Restore failed",
+    "Could not restore backup. Your previous collection was kept.": "Could not restore backup. Your previous collection was kept.",
+    "Could not restore backup: {0}": "Could not restore backup: {0}"
 }

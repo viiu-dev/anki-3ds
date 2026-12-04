@@ -49,17 +49,32 @@
 #define SFX_PCM_BYTES (64 * 1024)
 #define SFX_CHANNEL 1
 
-// Glyphs are rasterized at their on-screen size. This atlas replaces the
-// console's low-resolution system glyph sheet and can be refreshed without
-// bundling a very large .bcfnt file.
-#define CARD_ATLAS_W 1024
+#define CARD_ATLAS_W_NEW 1024
+#define CARD_ATLAS_W_OLD 512
 #define CARD_ATLAS_H 1024
 #define CARD_GLYPH_CACHE_MAX 4096
-// The existing layout was tuned against a roughly 30px system font.
+#define CARD_GLYPH_HASH_SIZE 8192
 #define CARD_FONT_EM_PX 30.0f
-// Put the baseline inside the 19px/100% line box. Noto's CJK ink reaches
-// about 0.84em above the baseline and 0.08em below it.
 #define CARD_FONT_BASELINE 0.84f
+
+static bool s_is_new_3ds = false;
+static int s_media_image_slots = 4;
+static int s_media_prefetch_slots = 1;
+static size_t s_media_file_max = 3u * 1024u * 1024u;
+static uint64_t s_media_pixel_max = 2u * 1024u * 1024u;
+static size_t s_media_svg_max = 1024u * 1024u;
+static int s_anim_slots = 2;
+static int s_anim_max_dim = 192;
+static uint64_t s_anim_budget = 2u * 1024u * 1024u;
+static size_t s_anim_avi_max = 3u * 1024u * 1024u;
+static size_t s_audio_pcm_target = 512u * 1024u;
+static size_t s_audio_prefetch_bytes = 128u * 1024u;
+static int s_atlas_w = CARD_ATLAS_W_OLD;
+static int s_atlas_h = CARD_ATLAS_H;
+
+bool ui_is_new_3ds(void) {
+    return s_is_new_3ds;
+}
 
 typedef struct {
     uint32_t codepoint;
@@ -128,8 +143,10 @@ static bool s_font_loaded = false;
 static bool s_fallback_loaded = false;
 static C3D_Tex s_card_atlas_tex;
 static bool s_card_atlas_ready = false;
-static uint8_t s_card_atlas[CARD_ATLAS_W * CARD_ATLAS_H * 4];
+static uint8_t* s_card_atlas = NULL;
+static size_t s_card_atlas_bytes = 0;
 static CardGlyph s_glyphs[CARD_GLYPH_CACHE_MAX];
+static int16_t s_glyph_hash[CARD_GLYPH_HASH_SIZE];
 static int s_glyph_count = 0;
 static int s_atlas_x = 0;
 static int s_atlas_y = 0;
@@ -187,7 +204,7 @@ static size_t swizzled_offset_w(int x, int y, int width) {
 }
 
 static size_t swizzled_offset(int x, int y) {
-    return swizzled_offset_w(x, y, CARD_ATLAS_W);
+    return swizzled_offset_w(x, y, s_atlas_w);
 }
 
 typedef struct {
@@ -262,7 +279,7 @@ static uint8_t* read_media_file(const char* path, size_t* out_size) {
         return NULL;
     }
     long size = ftell(file);
-    if (size <= 0 || (unsigned long)size > MEDIA_FILE_MAX) {
+    if (size <= 0 || (size_t)size > s_media_file_max) {
         fclose(file);
         return NULL;
     }
@@ -427,7 +444,7 @@ static bool decode_webp_image(
     int src_w = config.input.width;
     int src_h = config.input.height;
     if (src_w <= 0 || src_h <= 0) return false;
-    if ((uint64_t)src_w * (uint64_t)src_h > MEDIA_PIXEL_MAX) return false;
+    if ((uint64_t)src_w * (uint64_t)src_h > s_media_pixel_max) return false;
     int dst_w, dst_h;
     fit_dimensions(src_w, src_h, &dst_w, &dst_h);
 
@@ -486,7 +503,7 @@ static bool decode_svg_image(
     int* out_w,
     int* out_h
 ) {
-    if (size > MEDIA_SVG_MAX) return false;
+    if (size > s_media_svg_max) return false;
     NSVGimage* svg = nsvgParse(text, "px", 96.0f);
     if (!svg) return false;
     if (!isfinite(svg->width) || !isfinite(svg->height)
@@ -551,7 +568,7 @@ static bool decode_raster_image(
     int src_w = 0, src_h = 0, channels = 0;
     if (!stbi_info_from_memory(data, (int)size, &src_w, &src_h, &channels)) return false;
     if (src_w <= 0 || src_h <= 0) return false;
-    if ((uint64_t)src_w * (uint64_t)src_h > MEDIA_PIXEL_MAX) return false;
+    if ((uint64_t)src_w * (uint64_t)src_h > s_media_pixel_max) return false;
     int dst_w, dst_h;
     fit_dimensions(src_w, src_h, &dst_w, &dst_h);
     unsigned char* pixels = stbi_load_from_memory(data, (int)size, &src_w, &src_h, &channels, 4);
@@ -604,13 +621,13 @@ static MediaPrefetch s_prefetch[MEDIA_PREFETCH_SLOTS];
 static uint64_t s_prefetch_clock;
 
 static int media_image_slot(void) {
-    for (int i = 0; i < MEDIA_IMAGE_SLOTS; i++) {
+    for (int i = 0; i < s_media_image_slots; i++) {
         if (!s_media_images[i].ready) {
             return i;
         }
     }
     int slot = 0;
-    for (int i = 1; i < MEDIA_IMAGE_SLOTS; i++) {
+    for (int i = 1; i < s_media_image_slots; i++) {
         if (s_media_images[i].used < s_media_images[slot].used) slot = i;
     }
     C3D_TexDelete(&s_media_images[slot].tex);
@@ -631,13 +648,13 @@ void ui_media_prefetch_clear(void) {
 
 bool ui_media_prefetch(const char* path) {
     if (!path || !path[0]) return false;
-    for (int i = 0; i < MEDIA_IMAGE_SLOTS; i++) {
+    for (int i = 0; i < s_media_image_slots; i++) {
         if (s_media_images[i].ready && strcmp(s_media_images[i].path, path) == 0) {
             return true;
         }
     }
     int hit = -1;
-    for (int i = 0; i < MEDIA_PREFETCH_SLOTS; i++) {
+    for (int i = 0; i < s_media_prefetch_slots; i++) {
         if (s_prefetch[i].pixels && strcmp(s_prefetch[i].path, path) == 0) {
             hit = i;
             break;
@@ -659,7 +676,7 @@ bool ui_media_prefetch(const char* path) {
         return false;
     }
     int slot = -1;
-    for (int i = 0; i < MEDIA_PREFETCH_SLOTS; i++) {
+    for (int i = 0; i < s_media_prefetch_slots; i++) {
         if (!s_prefetch[i].pixels) {
             slot = i;
             break;
@@ -667,7 +684,7 @@ bool ui_media_prefetch(const char* path) {
     }
     if (slot < 0) {
         slot = 0;
-        for (int i = 1; i < MEDIA_PREFETCH_SLOTS; i++) {
+        for (int i = 1; i < s_media_prefetch_slots; i++) {
             if (s_prefetch[i].used < s_prefetch[slot].used) slot = i;
         }
         free(s_prefetch[slot].pixels);
@@ -682,7 +699,7 @@ bool ui_media_prefetch(const char* path) {
 
 int ui_media_image(const char* path, int* out_width, int* out_height) {
     if (!path || !path[0]) return -1;
-    for (int i = 0; i < MEDIA_IMAGE_SLOTS; i++) {
+    for (int i = 0; i < s_media_image_slots; i++) {
         if (s_media_images[i].ready && strcmp(s_media_images[i].path, path) == 0) {
             s_media_images[i].used = ++s_media_clock;
             if (out_width) *out_width = s_media_images[i].image_w;
@@ -690,7 +707,7 @@ int ui_media_image(const char* path, int* out_width, int* out_height) {
             return i;
         }
     }
-    for (int i = 0; i < MEDIA_PREFETCH_SLOTS; i++) {
+    for (int i = 0; i < s_media_prefetch_slots; i++) {
         if (s_prefetch[i].pixels && strcmp(s_prefetch[i].path, path) == 0) {
             int slot = media_image_slot();
             MediaImage* image = &s_media_images[slot];
@@ -838,14 +855,14 @@ void ui_anim_close_all(void) {
 }
 
 static int anim_free_slot(void) {
-    for (int i = 0; i < UI_ANIM_SLOTS; i++) {
+    for (int i = 0; i < s_anim_slots; i++) {
         if (!s_anims[i].used) return i;
     }
     return -1;
 }
 
 static bool anim_valid(int id) {
-    return id >= 0 && id < UI_ANIM_SLOTS && s_anims[id].used;
+    return id >= 0 && id < s_anim_slots && s_anims[id].used;
 }
 
 // Upload the current frame canvas to the slot texture.
@@ -896,7 +913,7 @@ static const uint8_t* anim_current_pixels(UiAnim* anim) {
 // Shrink dimensions until frames*w*h*4 fits the budget.
 static void anim_fit_budget(int frames, int* w, int* h) {
     while (frames > 0 && *w > 0 && *h > 0
-        && (uint64_t)frames * (uint64_t)*w * (uint64_t)*h * 4 > UI_ANIM_BUDGET) {
+        && (uint64_t)frames * (uint64_t)*w * (uint64_t)*h * 4 > s_anim_budget) {
         if (*w <= 32 || *h <= 32) break;
         *w /= 2;
         *h /= 2;
@@ -927,13 +944,13 @@ static int anim_open_gif(UiAnim* anim, const uint8_t* data, size_t size) {
     }
     int dst_w, dst_h;
     fit_dimensions(src_w, src_h, &dst_w, &dst_h);
-    if (dst_w > UI_ANIM_MAX_DIM || dst_h > UI_ANIM_MAX_DIM) {
+    if (dst_w > s_anim_max_dim || dst_h > s_anim_max_dim) {
         if (dst_w >= dst_h) {
-            dst_h = (int)((int64_t)dst_h * UI_ANIM_MAX_DIM / dst_w);
-            dst_w = UI_ANIM_MAX_DIM;
+            dst_h = (int)((int64_t)dst_h * s_anim_max_dim / dst_w);
+            dst_w = s_anim_max_dim;
         } else {
-            dst_w = (int)((int64_t)dst_w * UI_ANIM_MAX_DIM / dst_h);
-            dst_h = UI_ANIM_MAX_DIM;
+            dst_w = (int)((int64_t)dst_w * s_anim_max_dim / dst_h);
+            dst_h = s_anim_max_dim;
         }
         if (dst_w < 1) dst_w = 1;
         if (dst_h < 1) dst_h = 1;
@@ -941,7 +958,7 @@ static int anim_open_gif(UiAnim* anim, const uint8_t* data, size_t size) {
     anim_fit_budget(frames, &dst_w, &dst_h);
     int keep = frames;
     while (keep > 1
-        && (uint64_t)keep * (uint64_t)dst_w * (uint64_t)dst_h * 4 > UI_ANIM_BUDGET) {
+        && (uint64_t)keep * (uint64_t)dst_w * (uint64_t)dst_h * 4 > s_anim_budget) {
         keep--;
     }
     size_t plane = (size_t)dst_w * (size_t)dst_h * 4;
@@ -1036,13 +1053,13 @@ static int anim_open_webp(UiAnim* anim, uint8_t* data, size_t size) {
     }
     int dst_w, dst_h;
     fit_dimensions(src_w, src_h, &dst_w, &dst_h);
-    if (dst_w > UI_ANIM_MAX_DIM || dst_h > UI_ANIM_MAX_DIM) {
+    if (dst_w > s_anim_max_dim || dst_h > s_anim_max_dim) {
         if (dst_w >= dst_h) {
-            dst_h = (int)((int64_t)dst_h * UI_ANIM_MAX_DIM / dst_w);
-            dst_w = UI_ANIM_MAX_DIM;
+            dst_h = (int)((int64_t)dst_h * s_anim_max_dim / dst_w);
+            dst_w = s_anim_max_dim;
         } else {
-            dst_w = (int)((int64_t)dst_w * UI_ANIM_MAX_DIM / dst_h);
-            dst_h = UI_ANIM_MAX_DIM;
+            dst_w = (int)((int64_t)dst_w * s_anim_max_dim / dst_h);
+            dst_h = s_anim_max_dim;
         }
         if (dst_w < 1) dst_w = 1;
         if (dst_h < 1) dst_h = 1;
@@ -1161,7 +1178,7 @@ static int anim_parse_avi(
             if (movi_end > size) movi_end = size;
             break;
         }
-        if (length > UI_ANIM_AVI_MAX + 16) break;
+        if (length > s_anim_avi_max + 16) break;
         pos += 8 + length + (length & 1);
     }
     if (movi == 0) return -1;
@@ -1222,7 +1239,7 @@ static bool anim_decode_avi_frame(UiAnim* anim, int index) {
 }
 
 static int anim_open_avi(UiAnim* anim, uint8_t* data, size_t size) {
-    if (size > UI_ANIM_AVI_MAX) {
+    if (size > s_anim_avi_max) {
         return -1;
     }
     int* offsets = NULL;
@@ -1254,13 +1271,13 @@ static int anim_open_avi(UiAnim* anim, uint8_t* data, size_t size) {
     }
     int dst_w, dst_h;
     fit_dimensions(src_w, src_h, &dst_w, &dst_h);
-    if (dst_w > UI_ANIM_MAX_DIM || dst_h > UI_ANIM_MAX_DIM) {
+    if (dst_w > s_anim_max_dim || dst_h > s_anim_max_dim) {
         if (dst_w >= dst_h) {
-            dst_h = (int)((int64_t)dst_h * UI_ANIM_MAX_DIM / dst_w);
-            dst_w = UI_ANIM_MAX_DIM;
+            dst_h = (int)((int64_t)dst_h * s_anim_max_dim / dst_w);
+            dst_w = s_anim_max_dim;
         } else {
-            dst_w = (int)((int64_t)dst_w * UI_ANIM_MAX_DIM / dst_h);
-            dst_h = UI_ANIM_MAX_DIM;
+            dst_w = (int)((int64_t)dst_w * s_anim_max_dim / dst_h);
+            dst_h = s_anim_max_dim;
         }
         if (dst_w < 1) dst_w = 1;
         if (dst_h < 1) dst_h = 1;
@@ -1476,7 +1493,7 @@ static void audio_set_mix(int channels) {
 
 static bool audio_buffer_ensure(void) {
     if (s_audio_pcm) return true;
-    size_t size = AUDIO_PCM_BYTES;
+    size_t size = s_audio_pcm_target;
     while (size >= 128 * 1024) {
         s_audio_pcm = (int16_t*)linearAlloc(size);
         if (s_audio_pcm) {
@@ -1954,14 +1971,14 @@ bool ui_audio_prefetch(const char* path) {
     if (!path || !path[0]) return false;
     if (s_prefetch_pcm && strcmp(s_prefetch_audio_path, path) == 0) return true;
     if (!s_prefetch_pcm) {
-        s_prefetch_pcm = (int16_t*)malloc(AUDIO_PREFETCH_PCM_BYTES);
+        s_prefetch_pcm = (int16_t*)malloc(s_audio_prefetch_bytes);
         if (!s_prefetch_pcm) return false;
     }
     int channels = 0;
     int rate = 0;
     size_t samples = 0;
     bool ok = audio_decode_path(
-        path, s_prefetch_pcm, AUDIO_PREFETCH_PCM_BYTES, &channels, &rate, &samples);
+        path, s_prefetch_pcm, s_audio_prefetch_bytes, &channels, &rate, &samples);
     if (!ok || samples == 0) {
         s_prefetch_channels = 0;
         s_prefetch_rate = 0;
@@ -2027,8 +2044,16 @@ static int card_font_px(float scale) {
     return px < 6 ? 6 : px;
 }
 
+static uint32_t glyph_hash_key(uint32_t codepoint, int px) {
+    uint32_t h = codepoint * 2654435761u ^ ((uint32_t)px * 40503u);
+    return h & (CARD_GLYPH_HASH_SIZE - 1);
+}
+
 static void reset_card_atlas(void) {
-    memset(s_card_atlas, 0, sizeof(s_card_atlas));
+    if (s_card_atlas && s_card_atlas_bytes > 0) {
+        memset(s_card_atlas, 0, s_card_atlas_bytes);
+    }
+    memset(s_glyph_hash, 0xFF, sizeof(s_glyph_hash));
     s_glyph_count = 0;
     s_atlas_x = 0;
     s_atlas_y = 0;
@@ -2038,12 +2063,28 @@ static void reset_card_atlas(void) {
 }
 
 static CardGlyph* find_glyph(uint32_t codepoint, int px) {
-    for (int i = 0; i < s_glyph_count; i++) {
-        if (s_glyphs[i].codepoint == codepoint && s_glyphs[i].px == px) {
-            return &s_glyphs[i];
+    uint32_t slot = glyph_hash_key(codepoint, px);
+    for (int probe = 0; probe < CARD_GLYPH_HASH_SIZE; probe++) {
+        int16_t idx = s_glyph_hash[slot];
+        if (idx < 0) return NULL;
+        CardGlyph* g = &s_glyphs[idx];
+        if (g->codepoint == codepoint && g->px == px) {
+            return g;
         }
+        slot = (slot + 1u) & (CARD_GLYPH_HASH_SIZE - 1);
     }
     return NULL;
+}
+
+static void insert_glyph_hash(int index, uint32_t codepoint, int px) {
+    uint32_t slot = glyph_hash_key(codepoint, px);
+    for (int probe = 0; probe < CARD_GLYPH_HASH_SIZE; probe++) {
+        if (s_glyph_hash[slot] < 0) {
+            s_glyph_hash[slot] = (int16_t)index;
+            return;
+        }
+        slot = (slot + 1u) & (CARD_GLYPH_HASH_SIZE - 1);
+    }
 }
 
 static uint32_t utf8_next(const unsigned char** cursor) {
@@ -2112,18 +2153,19 @@ static CardGlyph* ensure_glyph(uint32_t codepoint, int px) {
     int cell_h = height + 2;
     if (cell_w < 2) cell_w = 2;
     if (cell_h < 2) cell_h = 2;
-    if (s_atlas_x + cell_w > CARD_ATLAS_W) {
+    if (s_atlas_x + cell_w > s_atlas_w) {
         s_atlas_x = 0;
         s_atlas_y += s_atlas_row_h + 1;
         s_atlas_row_h = 0;
     }
-    if (s_atlas_y + cell_h > CARD_ATLAS_H) {
+    if (s_atlas_y + cell_h > s_atlas_h || !s_card_atlas) {
         s_atlas_full = true;
         if (bitmap) stbtt_FreeBitmap(bitmap, NULL);
         return NULL;
     }
 
-    CardGlyph* glyph_entry = &s_glyphs[s_glyph_count++];
+    int glyph_idx = s_glyph_count++;
+    CardGlyph* glyph_entry = &s_glyphs[glyph_idx];
     glyph_entry->codepoint = codepoint;
     glyph_entry->px = px;
     glyph_entry->font = font_index;
@@ -2135,6 +2177,7 @@ static CardGlyph* ensure_glyph(uint32_t codepoint, int px) {
     glyph_entry->offset_x = offset_x;
     glyph_entry->offset_y = offset_y;
     glyph_entry->advance = advance_units * em_scale;
+    insert_glyph_hash(glyph_idx, codepoint, px);
 
     if (bitmap && width > 0 && height > 0) {
         for (int row = 0; row < height; row++) {
@@ -2198,7 +2241,39 @@ void ui_reset_card_text(void) {
 bool ui_init(const void* font_data, size_t font_size, const void* fallback_data, size_t fallback_size) {
     if (s_initialized) return true;
 
-    osSetSpeedupEnable(true);
+    bool new3ds = false;
+    if (R_SUCCEEDED(APT_CheckNew3DS(&new3ds)) && new3ds) {
+        s_is_new_3ds = true;
+        osSetSpeedupEnable(true);
+        s_media_image_slots = MEDIA_IMAGE_SLOTS;
+        s_media_prefetch_slots = MEDIA_PREFETCH_SLOTS;
+        s_media_file_max = MEDIA_FILE_MAX;
+        s_media_pixel_max = MEDIA_PIXEL_MAX;
+        s_media_svg_max = MEDIA_SVG_MAX;
+        s_anim_slots = UI_ANIM_SLOTS;
+        s_anim_max_dim = UI_ANIM_MAX_DIM;
+        s_anim_budget = UI_ANIM_BUDGET;
+        s_anim_avi_max = UI_ANIM_AVI_MAX;
+        s_audio_pcm_target = AUDIO_PCM_BYTES;
+        s_audio_prefetch_bytes = AUDIO_PREFETCH_PCM_BYTES;
+        s_atlas_w = CARD_ATLAS_W_NEW;
+        s_atlas_h = CARD_ATLAS_H;
+    } else {
+        s_is_new_3ds = false;
+        s_media_image_slots = 4;
+        s_media_prefetch_slots = 1;
+        s_media_file_max = 3u * 1024u * 1024u;
+        s_media_pixel_max = 2u * 1024u * 1024u;
+        s_media_svg_max = 1024u * 1024u;
+        s_anim_slots = 2;
+        s_anim_max_dim = 192;
+        s_anim_budget = 2u * 1024u * 1024u;
+        s_anim_avi_max = 3u * 1024u * 1024u;
+        s_audio_pcm_target = 512u * 1024u;
+        s_audio_prefetch_bytes = 128u * 1024u;
+        s_atlas_w = CARD_ATLAS_W_OLD;
+        s_atlas_h = CARD_ATLAS_H;
+    }
     if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) {
         return false;
     }
@@ -2210,11 +2285,8 @@ bool ui_init(const void* font_data, size_t font_size, const void* fallback_data,
 
     s_top_target = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
     s_bottom_target = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
-    // These counts are glyphs, not bytes. Full-screen cards only draw the
-    // visible lines, so 8192 leaves ample headroom without reserving a large
-    // block of the Old 3DS linear heap.
-    s_text_buf = C2D_TextBufNew(8192);
-    s_measure_buf = C2D_TextBufNew(2048);
+    s_text_buf = C2D_TextBufNew(s_is_new_3ds ? 8192 : 4096);
+    s_measure_buf = C2D_TextBufNew(s_is_new_3ds ? 2048 : 1024);
 
     int font_offset = -1;
     if (font_data && font_size > 0) {
@@ -2229,13 +2301,20 @@ bool ui_init(const void* font_data, size_t font_size, const void* fallback_data,
     s_fallback_loaded = fallback_offset >= 0 &&
         stbtt_InitFont(&s_fallback, (const unsigned char*)fallback_data, fallback_offset);
     if (s_font_loaded) {
-        s_card_atlas_ready = C3D_TexInit(&s_card_atlas_tex, CARD_ATLAS_W, CARD_ATLAS_H, GPU_RGBA8);
+        s_card_atlas_bytes = (size_t)s_atlas_w * (size_t)s_atlas_h * 4u;
+        s_card_atlas = (uint8_t*)calloc(1, s_card_atlas_bytes);
+        if (s_card_atlas) {
+            s_card_atlas_ready = C3D_TexInit(&s_card_atlas_tex, (u16)s_atlas_w, (u16)s_atlas_h, GPU_RGBA8);
+        }
         if (s_card_atlas_ready) {
             C3D_TexSetFilter(&s_card_atlas_tex, GPU_NEAREST, GPU_NEAREST);
             C3D_TexSetWrap(&s_card_atlas_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
             reset_card_atlas();
             commit_card_atlas();
         } else {
+            free(s_card_atlas);
+            s_card_atlas = NULL;
+            s_card_atlas_bytes = 0;
             s_font_loaded = false;
         }
     }
@@ -2264,6 +2343,9 @@ void ui_fini(void) {
         C3D_TexDelete(&s_card_atlas_tex);
         s_card_atlas_ready = false;
     }
+    free(s_card_atlas);
+    s_card_atlas = NULL;
+    s_card_atlas_bytes = 0;
     s_font_loaded = false;
     s_glyph_count = 0;
     s_atlas_dirty = false;
@@ -2427,10 +2509,10 @@ static void draw_card_glyph(const CardGlyph* glyph, float x, float y, uint32_t c
     Tex3DS_SubTexture subtexture = {
         .width = (u16)glyph->width,
         .height = (u16)glyph->height,
-        .left = (float)glyph->atlas_x / (float)CARD_ATLAS_W,
-        .top = 1.0f - (float)glyph->atlas_y / (float)CARD_ATLAS_H,
-        .right = (float)(glyph->atlas_x + glyph->width) / (float)CARD_ATLAS_W,
-        .bottom = 1.0f - (float)(glyph->atlas_y + glyph->height) / (float)CARD_ATLAS_H,
+        .left = (float)glyph->atlas_x / (float)s_atlas_w,
+        .top = 1.0f - (float)glyph->atlas_y / (float)s_atlas_h,
+        .right = (float)(glyph->atlas_x + glyph->width) / (float)s_atlas_w,
+        .bottom = 1.0f - (float)(glyph->atlas_y + glyph->height) / (float)s_atlas_h,
     };
     C2D_Image image = { .tex = &s_card_atlas_tex, .subtex = &subtexture };
     C2D_ImageTint tint;

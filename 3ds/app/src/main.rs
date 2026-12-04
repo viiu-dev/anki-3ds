@@ -10,6 +10,7 @@ mod backup;
 mod clock;
 mod controls;
 mod event_log;
+mod hw;
 mod i18n;
 mod leds;
 mod media_sync;
@@ -779,13 +780,18 @@ enum PrefetchFile {
 }
 
 fn prefetch_for_card(backend: &Backend, card: &backend::OfferedCard) -> Vec<PrefetchFile> {
-    let mut files = Vec::new();
+    let limit = hw::profile().prefetch_queue_depth;
+    let audio_limit = (limit / 2).max(1);
+    let mut files = Vec::with_capacity(limit);
     for item in card
         .question_media
         .iter()
         .chain(card.answer_media.iter())
         .filter(|item| item.audio)
     {
+        if files.len() >= audio_limit {
+            break;
+        }
         if backend.media_exists(&item.filename) {
             files.push(PrefetchFile::Audio(backend.media_path(&item.filename)));
         }
@@ -796,6 +802,9 @@ fn prefetch_for_card(backend: &Backend, card: &backend::OfferedCard) -> Vec<Pref
         .chain(card.question_media.iter())
         .filter(|item| item.kind == backend::MediaKind::Image)
     {
+        if files.len() >= limit {
+            break;
+        }
         if backend.media_exists(&item.filename) {
             files.push(PrefetchFile::Image(backend.media_path(&item.filename)));
         }
@@ -836,7 +845,9 @@ impl Prefetch {
         let handle = std::thread::Builder::new()
             .name("prefetch".into())
             .stack_size(256 * 1024)
-            .spawn(move || loop {
+            .spawn(move || {
+                hw::lower_background_thread_priority(5);
+                loop {
                 let (gen_id, files) = {
                     let (lock, cv) = &*worker_state;
                     let mut guard = lock
@@ -867,6 +878,7 @@ impl Prefetch {
                             Ui::audio_prefetch(&path);
                         }
                     }
+                }
                 }
             })
             .ok();
@@ -1438,6 +1450,7 @@ enum Screen {
         selected: usize,
         backups: Vec<backup::Entry>,
         status: Option<String>,
+        can_create: bool,
         previous: Box<Screen>,
     },
     BackupConfirm {
@@ -1514,6 +1527,7 @@ enum Action {
     MediaSync,
     CheckUpdates,
     DismissUpdate,
+    OpenBackups,
     Exit,
 }
 
@@ -1883,8 +1897,9 @@ const NETWORK_ITEMS: [SettingsItem; 8] = [
     SettingsItem::Toggle(ToggleKind::CheckUpdates),
     SettingsItem::Action(Action::CheckUpdates, "Check now"),
 ];
-const SYSTEM_ITEMS: [SettingsItem; 3] = [
+const SYSTEM_ITEMS: [SettingsItem; 4] = [
     SettingsItem::Toggle(ToggleKind::ConsoleLeds),
+    SettingsItem::Action(Action::OpenBackups, "Restore from backup"),
     SettingsItem::Action(Action::Quickstart, "Quickstart guide"),
     SettingsItem::Action(Action::Help, "Help"),
 ];
@@ -2403,6 +2418,17 @@ fn main() {
     theme::init();
     controls::init();
     leds::init();
+    let hw_profile = hw::init(Ui::is_new_3ds());
+    event(&format!(
+        "HW_PROFILE model={} sqlite_cache_kb={} img_slots={} anim_slots={} audio_kb={} atlas={}x{}",
+        hw_profile.model_name(),
+        hw_profile.sqlite_cache_kb,
+        hw_profile.image_slots,
+        hw_profile.anim_slots,
+        hw_profile.audio_pcm_bytes / 1024,
+        hw_profile.atlas_width,
+        hw_profile.atlas_height,
+    ));
     // Hold one SOC handle for the app's lifetime, so the shared service never
     // drops to zero references between syncs and the static buffer is never
     // re-initialised.
@@ -2884,6 +2910,8 @@ fn main() {
             && down.contains(KeyPad::Y)
         {
             Action::DismissUpdate
+        } else if matches!(screen, Screen::Error(_)) && down.contains(KeyPad::Y) {
+            Action::OpenBackups
         } else if matches!(screen, Screen::SettingsToolbar { .. }) && down.contains(KeyPad::X) {
             Action::Right
         } else if matches!(screen, Screen::Stats { .. }) && down.contains(KeyPad::L) {
@@ -3190,16 +3218,37 @@ fn main() {
                     }
                 }
                 Screen::SettingsBackups {
-                    selected, backups, ..
+                    selected,
+                    backups,
+                    can_create,
+                    ..
                 } => {
-                    let length = backups.len() + 1;
-                    let start = list_start(*selected, length);
-                    if let Some(index) = list_hit(x, y, start, length) {
-                        *selected = index;
+                    let offset = usize::from(*can_create);
+                    let length = backups.len() + offset;
+                    let visible = 7usize;
+                    let start = (*selected).saturating_sub(visible - 1).min(length.saturating_sub(visible));
+                    if (194.0..222.0).contains(&y)
+                        && (12.0..308.0).contains(&x)
+                        && *selected >= offset
+                        && backups.get(*selected - offset).is_some()
+                    {
                         Action::Primary
+                    } else if length > 0 && y >= SETTINGS_TILE_Y0 && y < SETTINGS_TILE_Y0 + visible as f32 * (SETTINGS_TILE_H + SETTINGS_TILE_GAP) {
+                        if let Some(index) = list_hit(x, y, start, length.min(start + visible)) {
+                            *selected = index;
+                            Action::Primary
+                        } else {
+                            Action::None
+                        }
                     } else {
                         Action::None
                     }
+                }
+                Screen::Error(_) if (86.0..118.0).contains(&y) && (40.0..280.0).contains(&x) => {
+                    Action::Primary
+                }
+                Screen::Error(_) if (128.0..160.0).contains(&y) && (40.0..280.0).contains(&x) => {
+                    Action::OpenBackups
                 }
                 Screen::BackupConfirm { .. } if (194.0..222.0).contains(&y) => {
                     if x < 160.0 {
@@ -3305,6 +3354,7 @@ fn main() {
                     "UNDO" => Action::Undo,
                     "CLOCK" => Action::Clock,
                     "CHECK_UPDATES" => Action::CheckUpdates,
+                    "BACKUPS" => Action::OpenBackups,
                     "EXIT" => Action::Exit,
                     "UP" => Action::Up,
                     "DOWN" => Action::Down,
@@ -3417,6 +3467,7 @@ fn main() {
                                 selected: 0,
                                 backups: backup::list(),
                                 status: None,
+                                can_create: backend.is_some(),
                                 previous: Box::new(settings),
                             },
                             SettingsCategory::Language => Screen::SettingsChoice {
@@ -3825,33 +3876,36 @@ fn main() {
                 selected,
                 backups,
                 status,
+                can_create,
                 ..
             } = &mut screen
             {
+                let offset = usize::from(*can_create);
+                let total = backups.len() + offset;
                 match action {
                     Action::Up | Action::Down => {
-                        *selected = list_step(
-                            *selected,
-                            backups.len() + 1,
-                            matches!(action, Action::Down),
-                        );
+                        if total > 0 {
+                            *selected = list_step(*selected, total, matches!(action, Action::Down));
+                        }
                         *status = None;
                         return Ok(());
                     }
                     Action::Primary => {
-                        if *selected == 0 {
+                        if *can_create && *selected == 0 {
                             let b = backend.as_mut().ok_or("collection unavailable")?;
                             let ms = b.collection_modified_ms().unwrap_or(current_ms);
                             let entry = backup::create_from_backend(b, ms, None)?;
                             *backups = backup::list();
                             *status = Some(i18n::format("Backup created: {0}", &[&entry.label]));
                             event(&format!("BACKUP_CREATED {}", entry.filename));
-                        } else if let Some(entry) = backups.get(*selected - 1).cloned() {
-                            let old = std::mem::replace(&mut screen, Screen::Decks);
-                            screen = Screen::BackupConfirm {
-                                entry,
-                                previous: Box::new(old),
-                            };
+                        } else if *selected >= offset {
+                            if let Some(entry) = backups.get(*selected - offset).cloned() {
+                                let old = std::mem::replace(&mut screen, Screen::Decks);
+                                screen = Screen::BackupConfirm {
+                                    entry,
+                                    previous: Box::new(old),
+                                };
+                            }
                         }
                         return Ok(());
                     }
@@ -3865,56 +3919,109 @@ fn main() {
                 _ => None,
             };
             if let Some(entry) = restore_entry {
+                if let Some(active) = update_job.take() {
+                    active.cancel();
+                    drop(active);
+                    update_manual = false;
+                }
+                drop(clock_job.take());
                 if let Some(active) = media_job.take() {
                     active.cancel();
+                    drop(active);
+                }
+                if let Some(active) = job.take() {
+                    if let Some(done) = active.finish() {
+                        backend = done.backend;
+                    }
                 }
                 prefetch.stop();
                 Ui::audio_stop();
+                Ui::media_reset();
                 top_card.invalidate();
                 if let Some(active) = backend.take() {
-                    active.close()?;
-                }
-                if let Err(error) = backup::restore_file(&entry.path, std::path::Path::new(backend::PATH)) {
-                    backend = Backend::open_with_progress(progress.clone()).ok();
-                    return Err(error.into());
-                }
-                let mut reopened = match Backend::open_with_progress(progress.clone()) {
-                    Ok(b) => b,
-                    Err(error) => {
-                        screen = Screen::Error(user_error(error.as_ref()));
-                        return Ok(());
+                    if let Err(error) = active.close() {
+                        event(&format!(
+                            "BACKUP_CLOSE_WARN {}",
+                            error_text(error.as_ref())
+                        ));
                     }
-                };
-                current_ms = reopened.collection_modified_ms().unwrap_or(0);
-                let _ = i18n::save_backup_stamp(current_ms);
-                root = reopened.deck_tree()?;
-                collapsed.clear();
-                decks.clear();
-                collect_deck_items(&root, &collapsed, &mut decks);
-                selected = 0;
-                scroll_pos = 0;
-                card_scroll = 0;
-                review_scroll = 0.0;
-                review_max_scroll = 0.0;
-                review = ReviewState::default();
-                last_autoplay_card = None;
-                last_review_card = None;
-                card_media_pending = false;
-                playing_audio = None;
-                audio_queue.clear();
-                audio_queue_pos = 0;
-                rating_feedback = None;
-                leech_notice = None;
-                last_answered = None;
-                daily_studied = reopened.studied_today_text().unwrap_or_default();
-                backend = Some(reopened);
-                Ui::media_refresh();
-                event(&format!("BACKUP_RESTORED {}", entry.filename));
-                screen = Screen::Info {
-                    title: tr("Backup restored").into(),
-                    text: i18n::format("Restored collection from {0}.", &[&entry.label]),
-                    previous: Box::new(Screen::Decks),
-                };
+                }
+                match backup::restore_with_rollback(
+                    &entry.path,
+                    std::path::Path::new(backend::PATH),
+                    || Backend::open_with_progress(progress.clone()),
+                ) {
+                    Ok(mut reopened) => {
+                        current_ms = reopened.collection_modified_ms().unwrap_or(0);
+                        synced_ms = current_ms;
+                        let _ = i18n::save_backup_stamp(current_ms);
+                        root = reopened.deck_tree()?;
+                        collapsed.clear();
+                        decks.clear();
+                        collect_deck_items(&root, &collapsed, &mut decks);
+                        selected = 0;
+                        scroll_pos = 0;
+                        card_scroll = 0;
+                        review_scroll = 0.0;
+                        review_max_scroll = 0.0;
+                        review = ReviewState::default();
+                        last_autoplay_card = None;
+                        last_review_card = None;
+                        card_media_pending = false;
+                        playing_audio = None;
+                        audio_queue.clear();
+                        audio_queue_pos = 0;
+                        rating_feedback = None;
+                        leech_notice = None;
+                        last_answered = None;
+                        media_result = None;
+                        last_media_changed = 0;
+                        daily_studied = reopened.studied_today_text().unwrap_or_default();
+                        backend = Some(reopened);
+                        Ui::media_refresh();
+                        event(&format!("BACKUP_RESTORED {}", entry.filename));
+                        screen = Screen::Info {
+                            title: tr("Backup restored").into(),
+                            text: i18n::format("Restored collection from {0}.", &[&entry.label]),
+                            previous: Box::new(Screen::Decks),
+                        };
+                    }
+                    Err(failure) => {
+                        let reason = user_error(failure.error.as_ref());
+                        event(&format!(
+                            "BACKUP_RESTORE_ERROR {} rolled_back={} {}",
+                            entry.filename, failure.rolled_back, reason
+                        ));
+                        if failure.rolled_back {
+                            if let Ok(mut previous_backend) =
+                                Backend::open_with_progress(progress.clone())
+                            {
+                                if let Ok(tree) = previous_backend.deck_tree() {
+                                    root = tree;
+                                    decks.clear();
+                                    collect_deck_items(&root, &collapsed, &mut decks);
+                                }
+                                backend = Some(previous_backend);
+                            }
+                        }
+                        let message = if failure.rolled_back && backend.is_some() {
+                            tr("Could not restore backup. Your previous collection was kept.")
+                                .to_owned()
+                        } else {
+                            i18n::format("Could not restore backup: {0}", &[&reason])
+                        };
+                        let previous_screen = if backend.is_some() {
+                            Screen::Decks
+                        } else {
+                            Screen::Error(message.clone())
+                        };
+                        screen = Screen::Info {
+                            title: tr("Restore failed").into(),
+                            text: message,
+                            previous: Box::new(previous_screen),
+                        };
+                    }
+                }
                 return Ok(());
             }
             let mut quickstart_finish = None;
@@ -5214,6 +5321,17 @@ fn main() {
                     update_dismissed = true;
                     event("UPDATE_DISMISSED");
                 }
+                Action::OpenBackups => {
+                    let old = std::mem::replace(&mut screen, Screen::Decks);
+                    screen = Screen::SettingsBackups {
+                        selected: 0,
+                        backups: backup::list(),
+                        status: None,
+                        can_create: backend.is_some(),
+                        previous: Box::new(old),
+                    };
+                    card_scroll = 0;
+                }
                 Action::None
                 | Action::Menu
                 | Action::MediaSync
@@ -5487,6 +5605,9 @@ fn main() {
             }
             if state == "DECKS" {
                 if let Some(b) = backend.as_mut() {
+                    if matches!(last_state.as_str(), "QUESTION" | "ANSWER") {
+                        b.shrink_memory();
+                    }
                     daily_studied = b.studied_today_text().unwrap_or_default();
                 }
                 if let Some(b) = backend.as_mut() {
@@ -5504,7 +5625,10 @@ fn main() {
                 selected = selected.min(decks.len().saturating_sub(1));
                 scroll_pos = scroll_pos.min(decks.len().saturating_sub(ROWS));
             }
-            event(&format!("{state} screen"));
+            event(&format!(
+                "{state} screen heap_bytes={}",
+                anki_3ds_sqlite_vfs::heap_used()
+            ));
             last_state = state.into();
         }
 
@@ -5957,22 +6081,31 @@ fn main() {
                 selected,
                 backups,
                 status,
+                can_create,
                 ..
             } => {
+                let offset = usize::from(*can_create);
                 Ui::fit_text(
                     200.0,
                     34.0,
                     0.62,
                     360.0,
                     current_theme().text,
-                    tr("Backups"),
+                    if *can_create {
+                        tr("Backups")
+                    } else {
+                        tr("Restore from backup")
+                    },
                 );
                 let subtitle = if let Some(text) = status.as_deref() {
                     text.to_owned()
-                } else if *selected == 0 {
+                } else if *can_create && *selected == 0 {
                     tr("Create a backup or select one to restore.").to_owned()
-                } else if let Some(entry) = backups.get(*selected - 1) {
-                    i18n::format("Backup: {0}", &[&entry.label])
+                } else if *selected >= offset {
+                    backups
+                        .get(*selected - offset)
+                        .map(|entry| i18n::format("Backup: {0}", &[&entry.row_label()]))
+                        .unwrap_or_default()
                 } else {
                     String::new()
                 };
@@ -5991,17 +6124,19 @@ fn main() {
                     current_theme().text_faint,
                     if backups.is_empty() {
                         tr("No backups saved yet.")
-                    } else {
+                    } else if *can_create {
                         tr("A creates or restores. B returns.")
+                    } else {
+                        tr("A restores selected backup. B returns.")
                     },
                 );
             }
             Screen::BackupConfirm { entry, .. } => {
-                header(400.0, tr("Restore backup"));
+                header(400.0, tr("Restore from backup"));
                 top_layout.draw(
                     &i18n::format(
                         "Replace the current collection with backup {0}? Unsynced changes since this backup will be lost.",
-                        &[&entry.label],
+                        &[&entry.row_label()],
                     ),
                     360.0,
                     200.0,
@@ -6587,20 +6722,34 @@ fn main() {
                 );
             }
             Screen::SettingsBackups {
-                selected, backups, ..
+                selected,
+                backups,
+                can_create,
+                ..
             } => {
-                header(320.0, tr("Backups"));
-                let length = backups.len() + 1;
-                let start = list_start(*selected, length);
-                for index in start..(start + SETTINGS_VISIBLE_ROWS).min(length) {
+                let offset = usize::from(*can_create);
+                let length = backups.len() + offset;
+                let visible = 7usize;
+                header(
+                    320.0,
+                    if *can_create {
+                        tr("Backups")
+                    } else {
+                        tr("Restore from backup")
+                    },
+                );
+                let start = (*selected)
+                    .saturating_sub(visible - 1)
+                    .min(length.saturating_sub(visible));
+                for index in start..(start + visible).min(length) {
                     let (x, y) = settings_tile(index - start);
                     let style = if index == *selected { 0 } else { 6 };
-                    let text = if index == 0 {
+                    let text = if *can_create && index == 0 {
                         tr("Create backup now").to_owned()
                     } else {
-                        backups[index - 1].row_label()
+                        backups[index - offset].row_label()
                     };
-                    let label = Ui::ellipsize(&text, 0.50, SETTINGS_TILE_W - 12.0);
+                    let label = Ui::ellipsize(&text, 0.48, SETTINGS_TILE_W - 12.0);
                     Ui::draw_button(
                         x,
                         y,
@@ -6611,6 +6760,17 @@ fn main() {
                         style,
                         false,
                     );
+                }
+                if backups.is_empty() {
+                    Ui::draw_text_centered(
+                        160.0,
+                        if *can_create { 104.0 } else { 96.0 },
+                        0.46,
+                        current_theme().text_muted,
+                        tr("No backups saved yet."),
+                    );
+                } else if *selected >= offset && backups.get(*selected - offset).is_some() {
+                    button(12.0, 194.0, 296.0, tr("Restore from backup [A]"), None, 0);
                 }
             }
             Screen::BackupConfirm { .. } => {
@@ -6669,8 +6829,15 @@ fn main() {
             }
             Screen::Error(_) => {
                 header(320.0, tr("Error"));
-                Ui::draw_text_centered(160.0, 90.0, 0.50, current_theme().text, tr("Retry [A]"));
-                Ui::draw_text_centered(160.0, 120.0, 0.50, current_theme().text, tr("START: Exit"));
+                button(40.0, 86.0, 240.0, tr("Retry [A]"), None, 0);
+                button(40.0, 128.0, 240.0, tr("Restore from backup [Y]"), None, 6);
+                Ui::draw_text_centered(
+                    160.0,
+                    182.0,
+                    0.46,
+                    current_theme().text_muted,
+                    tr("START: Exit"),
+                );
             }
         }
         let hide_footer = matches!(

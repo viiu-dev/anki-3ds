@@ -79,6 +79,7 @@ extern "C" {
         fallback_data: *const c_void,
         fallback_size: usize,
     ) -> bool;
+    fn ui_is_new_3ds() -> bool;
     fn ui_set_theme(theme: *const Theme);
     fn ui_wifi_connected() -> bool;
     fn ui_wifi_connected_now() -> bool;
@@ -127,6 +128,7 @@ extern "C" {
     fn ui_commit_card_text();
     fn ui_reset_card_text();
     fn ui_media_image(path: *const c_char, width: *mut c_int, height: *mut c_int) -> c_int;
+    fn ui_media_reset();
     fn ui_media_refresh();
     fn ui_media_draw(id: c_int, x: f32, y: f32, w: f32, h: f32);
     fn ui_media_prefetch(path: *const c_char) -> bool;
@@ -526,9 +528,18 @@ impl Ui {
         unsafe { ui_media_prefetch_clear() }
     }
 
+    pub fn media_reset() {
+        let _guard = lock_codec();
+        unsafe { ui_media_reset() }
+    }
+
     pub fn media_refresh() {
         let _guard = lock_codec();
         unsafe { ui_media_refresh() }
+    }
+
+    pub fn is_new_3ds() -> bool {
+        unsafe { ui_is_new_3ds() }
     }
 
     pub fn audio_play(path: &str) -> AudioAttempt {

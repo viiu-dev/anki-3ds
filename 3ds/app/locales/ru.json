@@ -390,5 +390,12 @@
     "Update available: {0}": "Доступно обновление: {0}",
     "Up to date (v{0})": "Актуальная версия (v{0})",
     "Update check failed: {0}": "Ошибка проверки: {0}",
-    "[Y] Dismiss": "[Y] Скрыть"
+    "[Y] Dismiss": "[Y] Скрыть",
+    "Restore from backup": "Восстановить из резервной копии",
+    "Restore from backup [A]": "Восстановить [A]",
+    "Restore from backup [Y]": "Восстановить [Y]",
+    "A restores selected backup. B returns.": "A восстанавливает выбранную копию. B — назад.",
+    "Restore failed": "Ошибка восстановления",
+    "Could not restore backup. Your previous collection was kept.": "Не удалось восстановить копию. Предыдущая коллекция сохранена.",
+    "Could not restore backup: {0}": "Не удалось восстановить копию: {0}"
 }

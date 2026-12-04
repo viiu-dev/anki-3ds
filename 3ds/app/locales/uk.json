@@ -390,5 +390,12 @@
     "Update available: {0}": "Доступне оновлення: {0}",
     "Up to date (v{0})": "Актуальна версія (v{0})",
     "Update check failed: {0}": "Помилка перевірки: {0}",
-    "[Y] Dismiss": "[Y] Сховати"
+    "[Y] Dismiss": "[Y] Сховати",
+    "Restore from backup": "Відновити з резервної копії",
+    "Restore from backup [A]": "Відновити [A]",
+    "Restore from backup [Y]": "Відновити [Y]",
+    "A restores selected backup. B returns.": "A відновлює вибрану копію. B — назад.",
+    "Restore failed": "Помилка відновлення",
+    "Could not restore backup. Your previous collection was kept.": "Не вдалося відновити копію. Попередню колекцію збережено.",
+    "Could not restore backup: {0}": "Не вдалося відновити копію: {0}"
 }

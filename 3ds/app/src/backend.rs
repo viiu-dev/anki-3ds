@@ -292,6 +292,13 @@ impl Backend {
             .set_tr(anki::prelude::I18n::new(&[super::i18n::language()]))
             .set_check_integrity(true)
             .build()?;
+        let hw_profile = super::hw::profile();
+        let _ = collection.storage.db().pragma_update(
+            None,
+            "cache_size",
+            -(i64::from(hw_profile.sqlite_cache_kb)),
+        );
+        anki_3ds_sqlite_vfs::set_soft_heap_limit(hw_profile.sqlite_soft_heap_bytes as i64);
         collection.set_configured_utc_offset(-super::clock::offset())?;
         let media_index = if super::media_sync::worker_active() {
             super::event("MEDIA_INIT_SKIPPED worker_active");
@@ -1249,8 +1256,14 @@ impl Backend {
         self.collection
             .storage
             .db()
-            .execute_batch("pragma wal_checkpoint(truncate)")?;
+            .execute_batch("pragma wal_checkpoint(truncate); pragma shrink_memory")?;
+        anki_3ds_sqlite_vfs::release_memory(1024 * 1024);
         Ok(())
+    }
+
+    pub fn shrink_memory(&self) {
+        let _ = self.collection.storage.db().execute_batch("pragma shrink_memory");
+        anki_3ds_sqlite_vfs::release_memory(1024 * 1024);
     }
 
     pub fn close(self) -> Result<()> {

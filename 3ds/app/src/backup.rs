@@ -5,7 +5,6 @@ use std::fs;
 use std::fs::File;
 use std::io;
 use std::io::Read;
-use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -173,6 +172,7 @@ pub fn create_in(source: &Path, dir: &Path, now_secs: i64) -> io::Result<Entry> 
     })
 }
 
+#[cfg(target_os = "horizon")]
 pub fn create_from_backend(
     backend: &mut super::backend::Backend,
     modified_ms: i64,
@@ -193,30 +193,232 @@ pub fn create_from_backend(
     Ok(entry)
 }
 
-pub fn restore_file(backup_path: &Path, target: &Path) -> io::Result<()> {
+pub fn validate_sqlite_backup(backup_path: &Path) -> io::Result<()> {
+    let meta = fs::metadata(backup_path)?;
+    let total_len = meta.len();
+    if total_len < 4096 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "backup file is too small",
+        ));
+    }
     let mut input = File::open(backup_path)?;
-    let mut header = [0u8; 16];
-    if input.read_exact(&mut header).is_err() || &header != b"SQLite format 3\0" {
+    let mut header = [0u8; 100];
+    input.read_exact(&mut header)?;
+    if &header[..16] != b"SQLite format 3\0" {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid backup file",
         ));
     }
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let mut temp = anki_3ds_sync_transport::storage::tempfile(parent, ".restore-")?;
-    temp.write_all(&header)?;
-    io::copy(&mut input, &mut temp)?;
-    temp.as_file().sync_all()?;
-    drop(input);
-    let path = temp.into_temp_path();
-    let wal = PathBuf::from(format!("{}-wal", target.display()));
-    let shm = PathBuf::from(format!("{}-shm", target.display()));
-    let _ = fs::remove_file(wal);
-    let _ = fs::remove_file(shm);
-    if target.exists() {
-        anki_3ds_sync_transport::storage::replace(&path, target)?;
+    let raw_page = u16::from_be_bytes([header[16], header[17]]);
+    let page_size: u64 = if raw_page == 1 {
+        65_536
+    } else if raw_page >= 512 && raw_page.is_power_of_two() {
+        u64::from(raw_page)
     } else {
-        fs::rename(&path, target)?;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid SQLite page size",
+        ));
+    };
+    if total_len % page_size != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated backup file",
+        ));
     }
     Ok(())
+}
+
+fn remove_sidecars(target: &Path) {
+    let wal = PathBuf::from(format!("{}-wal", target.display()));
+    let shm = PathBuf::from(format!("{}-shm", target.display()));
+    let lock = PathBuf::from(format!("{}.lock", target.display()));
+    let _ = fs::remove_file(wal);
+    let _ = fs::remove_file(shm);
+    if lock.is_dir() {
+        let _ = fs::remove_dir_all(lock);
+    } else {
+        let _ = fs::remove_file(lock);
+    }
+}
+
+fn copy_synced(source: &Path, dest: &Path) -> io::Result<()> {
+    let mut input = File::open(source)?;
+    let mut output = File::create(dest)?;
+    io::copy(&mut input, &mut output)?;
+    output.sync_all()?;
+    Ok(())
+}
+
+#[cfg(target_os = "horizon")]
+fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
+    if target.exists() {
+        anki_3ds_sync_transport::storage::replace(source, target)
+    } else {
+        fs::rename(source, target)
+    }
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
+    fs::rename(source, target)
+}
+
+pub fn restore_file(backup_path: &Path, target: &Path) -> io::Result<()> {
+    validate_sqlite_backup(backup_path)?;
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let temp_path = parent.join(".restore-tmp.anki2");
+    let _ = fs::remove_file(&temp_path);
+    if let Err(error) = copy_synced(backup_path, &temp_path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    remove_sidecars(target);
+    if let Err(error) = replace_file(&temp_path, target) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub struct RestoreFailure<E> {
+    pub error: E,
+    pub rolled_back: bool,
+}
+
+pub fn restore_with_rollback<T, E, F>(
+    backup_path: &Path,
+    target: &Path,
+    reopen: F,
+) -> Result<T, RestoreFailure<E>>
+where
+    E: From<io::Error>,
+    F: FnOnce() -> Result<T, E>,
+{
+    if let Err(error) = validate_sqlite_backup(backup_path) {
+        return Err(RestoreFailure {
+            error: error.into(),
+            rolled_back: true,
+        });
+    }
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let safety_path = parent.join(".pre-restore.anki2");
+    let _ = fs::remove_file(&safety_path);
+    let had_existing = target.is_file() && fs::metadata(target).is_ok_and(|m| m.len() > 0);
+    if had_existing {
+        if let Err(error) = copy_synced(target, &safety_path) {
+            let _ = fs::remove_file(&safety_path);
+            return Err(RestoreFailure {
+                error: error.into(),
+                rolled_back: true,
+            });
+        }
+    }
+    if let Err(error) = restore_file(backup_path, target) {
+        let mut rolled_back = !had_existing;
+        if had_existing && safety_path.is_file() {
+            remove_sidecars(target);
+            rolled_back = replace_file(&safety_path, target).is_ok();
+        }
+        let _ = fs::remove_file(&safety_path);
+        return Err(RestoreFailure { error: error.into(), rolled_back });
+    }
+    match reopen() {
+        Ok(value) => {
+            let _ = fs::remove_file(&safety_path);
+            Ok(value)
+        }
+        Err(error) => {
+            let mut rolled_back = false;
+            if had_existing && safety_path.is_file() {
+                remove_sidecars(target);
+                rolled_back = replace_file(&safety_path, target).is_ok();
+            }
+            let _ = fs::remove_file(&safety_path);
+            Err(RestoreFailure { error, rolled_back })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_sqlite_bytes(tag: u8, pages: usize) -> Vec<u8> {
+        let mut buf = vec![tag; pages * 4096];
+        buf[..16].copy_from_slice(b"SQLite format 3\0");
+        buf[16..18].copy_from_slice(&4096u16.to_be_bytes());
+        buf
+    }
+
+    #[test]
+    fn backup_list_sorts_newest_first_and_prunes_old_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "anki3ds-backup-test-list-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("collection.anki2");
+        fs::write(&src, fake_sqlite_bytes(1, 2)).unwrap();
+
+        let bdir = dir.join("backups");
+        let base_ts = 1_760_000_000i64;
+        for i in 0..10i64 {
+            create_in(&src, &bdir, base_ts + i * 60).unwrap();
+        }
+        let entries = list_in(&bdir);
+        assert_eq!(entries.len(), MAX_BACKUPS);
+        for pair in entries.windows(2) {
+            assert!(pair[0].timestamp > pair[1].timestamp);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_rejects_corrupt_or_truncated_backup_and_rolls_back_on_open_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "anki3ds-backup-test-restore-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("prototype.anki2");
+        let original = fake_sqlite_bytes(0xAA, 2);
+        fs::write(&target, &original).unwrap();
+
+        let truncated = dir.join("truncated.anki2");
+        let mut bad = fake_sqlite_bytes(0xBB, 1);
+        bad.push(0x99);
+        fs::write(&truncated, &bad).unwrap();
+        assert!(validate_sqlite_backup(&truncated).is_err());
+
+        let res: Result<(), RestoreFailure<io::Error>> =
+            restore_with_rollback(&truncated, &target, || Ok(()));
+        assert!(res.is_err());
+        assert_eq!(fs::read(&target).unwrap(), original);
+
+        let candidate = dir.join("candidate.anki2");
+        let cand_bytes = fake_sqlite_bytes(0xCC, 2);
+        fs::write(&candidate, &cand_bytes).unwrap();
+
+        let failed: Result<(), RestoreFailure<io::Error>> =
+            restore_with_rollback(&candidate, &target, || {
+                Err(io::Error::new(io::ErrorKind::InvalidData, "schema error"))
+            });
+        let failure = failed.unwrap_err();
+        assert!(failure.rolled_back);
+        assert_eq!(fs::read(&target).unwrap(), original);
+
+        let ok: Result<usize, RestoreFailure<io::Error>> =
+            restore_with_rollback(&candidate, &target, || Ok(42));
+        assert_eq!(ok.unwrap(), 42);
+        assert_eq!(fs::read(&target).unwrap(), cand_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
