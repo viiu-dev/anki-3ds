@@ -15,9 +15,25 @@
 
 #define CA_FILE "sdmc:/3ds/anki-3ds/cacert.pem"
 #define MAX_RESPONSE_BYTES (16u * 1024u * 1024u)
+#define MAX_RESPONSE_BYTES_LOW (4u * 1024u * 1024u)
 #define IO_BUFFER_BYTES (64u * 1024u)
+#define IO_BUFFER_BYTES_LOW (16u * 1024u)
 #define DNS_CACHE_MS (5u * 60u * 1000u)
 #define HTTPS_SLOT_COUNT 5
+
+static bool g_low_memory = false;
+
+void anki_3ds_https_set_low_memory(int enabled) {
+    g_low_memory = enabled != 0;
+}
+
+static size_t active_io_buffer_bytes(void) {
+    return g_low_memory ? IO_BUFFER_BYTES_LOW : IO_BUFFER_BYTES;
+}
+
+static size_t active_max_response_bytes(void) {
+    return g_low_memory ? MAX_RESPONSE_BYTES_LOW : MAX_RESPONSE_BYTES;
+}
 
 struct ResponseBuffer {
     uint8_t *data;
@@ -136,8 +152,10 @@ static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
         return written;
     }
     if (bytes == 0) return 0;
+    size_t max_resp = active_max_response_bytes();
+    size_t io_buf = active_io_buffer_bytes();
     if (buf->options && buf->options->write_body) {
-        size_t hint = (buf->content_length > 0 && (uint64_t)buf->content_length <= MAX_RESPONSE_BYTES)
+        size_t hint = (buf->content_length > 0 && (uint64_t)buf->content_length <= max_resp)
             ? (size_t)buf->content_length
             : 0;
         if (buf->options->write_body(buf->options->context, (const uint8_t *)ptr, bytes, hint) != 0)
@@ -145,17 +163,17 @@ static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
         buf->size += bytes;
         return bytes;
     }
-    if (bytes > MAX_RESPONSE_BYTES - buf->size) return 0;
+    if (bytes > max_resp - buf->size) return 0;
     if (buf->size + bytes > buf->capacity) {
-        size_t need = buf->size + bytes;            /* safe: bytes <= MAX - size */
-        size_t new_cap = buf->capacity ? buf->capacity : IO_BUFFER_BYTES;
+        size_t need = buf->size + bytes;
+        size_t new_cap = buf->capacity ? buf->capacity : io_buf;
         if (buf->capacity == 0 && buf->content_length > 0
-            && (uint64_t)buf->content_length <= MAX_RESPONSE_BYTES
+            && (uint64_t)buf->content_length <= max_resp
             && (size_t)buf->content_length > new_cap) {
             new_cap = (size_t)buf->content_length;
         }
         while (new_cap < need) {
-            if (new_cap > MAX_RESPONSE_BYTES / 2) { new_cap = MAX_RESPONSE_BYTES; break; }
+            if (new_cap > max_resp / 2) { new_cap = max_resp; break; }
             new_cap *= 2;
         }
         uint8_t *new_ptr = realloc(buf->data, new_cap);
@@ -433,8 +451,9 @@ static int request_with_ip(
     curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS, (long)connect_timeout_ms);
     curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, 0L);
     curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(easy, CURLOPT_BUFFERSIZE, (long)IO_BUFFER_BYTES);
-    curl_easy_setopt(easy, CURLOPT_UPLOAD_BUFFERSIZE, (long)IO_BUFFER_BYTES);
+    long io_buf_sz = (long)active_io_buffer_bytes();
+    curl_easy_setopt(easy, CURLOPT_BUFFERSIZE, io_buf_sz);
+    curl_easy_setopt(easy, CURLOPT_UPLOAD_BUFFERSIZE, io_buf_sz);
     curl_easy_setopt(easy, CURLOPT_TCP_NODELAY, 1L);
     curl_easy_setopt(easy, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(easy, CURLOPT_TCP_KEEPIDLE, 30L);
@@ -449,7 +468,7 @@ static int request_with_ip(
     curl_easy_setopt(easy, CURLOPT_XFERINFOFUNCTION, xfer_cb);
     curl_easy_setopt(easy, CURLOPT_XFERINFODATA, &rx_buf);
     curl_easy_setopt(easy, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(easy, CURLOPT_USERAGENT, "Anki3DS/1.1");
+    curl_easy_setopt(easy, CURLOPT_USERAGENT, "Anki3DS/1.2");
 
     if (is_get) {
         curl_easy_setopt(easy, CURLOPT_HTTPGET, 1L);

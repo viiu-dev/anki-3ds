@@ -119,7 +119,7 @@ AccessControlInfo:
     - soc:U
 SystemControlInfo:
   SaveDataSize: 0KB
-  RemasterVersion: 0
+  RemasterVersion: $(REMASTER_VERSION)
   StackSize: 0x200000
   Dependency:
     ac: 0x0004013000002402

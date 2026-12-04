@@ -80,6 +80,8 @@ int anki_3ds_https_global_init(void);
 
 void anki_3ds_https_cleanup(void);
 
+void anki_3ds_https_set_low_memory(int enabled);
+
 int anki_3ds_wifi_connected(void);
 
 int anki_3ds_random_bytes(uint8_t *out, size_t len);

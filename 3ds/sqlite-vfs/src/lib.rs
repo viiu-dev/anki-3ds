@@ -8,6 +8,8 @@ extern "C" {
     fn anki_3ds_vfs_flushes() -> u32;
     fn anki_3ds_heap_used() -> u32;
     fn anki_3ds_vfs_last_result() -> u32;
+    fn anki_3ds_vfs_set_soft_heap_limit(bytes: i64);
+    fn anki_3ds_vfs_release_memory(bytes: c_int) -> c_int;
 }
 
 /// Register the SD-only VFS before opening any SQLite connection.
@@ -29,4 +31,12 @@ pub fn heap_used() -> u32 {
 
 pub fn last_result() -> u32 {
     unsafe { anki_3ds_vfs_last_result() }
+}
+
+pub fn set_soft_heap_limit(bytes: i64) {
+    unsafe { anki_3ds_vfs_set_soft_heap_limit(bytes) }
+}
+
+pub fn release_memory(bytes: i32) -> i32 {
+    unsafe { anki_3ds_vfs_release_memory(bytes as c_int) }
 }

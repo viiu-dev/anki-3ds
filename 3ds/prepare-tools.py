@@ -55,6 +55,25 @@ def main():
     fetch(LOCK["ca"], ROOT / "out/3ds/https-sources/cacert.pem")
     (TOOLS / "bin").mkdir(parents=True, exist_ok=True)
     makerom = source("makerom") / "makerom"
+    # makerom 0.19.0 defines VER_MAJOR/VER_MINOR in version.h, shadowing the
+    # title_ver_index enum in user_settings.c and dropping the CIA minor version.
+    version_h = makerom / "src/version.h"
+    vh_text = version_h.read_text()
+    if "#define VER_MAJOR" in vh_text:
+        version_h.write_text(
+            vh_text.replace("VER_MAJOR", "MAKEROM_VER_MAJOR")
+            .replace("VER_MINOR", "MAKEROM_VER_MINOR")
+            .replace("VER_PATCH", "MAKEROM_VER_PATCH")
+        )
+    user_settings_c = makerom / "src/user_settings.c"
+    us_text = user_settings_c.read_text()
+    if "APP_NAME, VER_MAJOR, VER_MINOR, VER_PATCH" in us_text:
+        user_settings_c.write_text(
+            us_text.replace(
+                "APP_NAME, VER_MAJOR, VER_MINOR, VER_PATCH",
+                "APP_NAME, MAKEROM_VER_MAJOR, MAKEROM_VER_MINOR, MAKEROM_VER_PATCH",
+            )
+        )
     subprocess.run(["make", "-C", str(makerom), "deps", "-j4"], check=True)
     subprocess.run(["make", "-C", str(makerom), "-j4"], check=True)
     shutil.copy2(makerom / "bin/makerom", TOOLS / "bin/makerom")

@@ -390,5 +390,12 @@
     "Update available: {0}": "Mise à jour disponible : {0}",
     "Up to date (v{0})": "À jour (v{0})",
     "Update check failed: {0}": "Échec de vérification : {0}",
-    "[Y] Dismiss": "[Y] Fermer"
+    "[Y] Dismiss": "[Y] Fermer",
+    "Restore from backup": "Restaurer une sauvegarde",
+    "Restore from backup [A]": "Restaurer [A]",
+    "Restore from backup [Y]": "Restaurer [Y]",
+    "A restores selected backup. B returns.": "A restaure la sauvegarde choisie. B retourne.",
+    "Restore failed": "Échec de la restauration",
+    "Could not restore backup. Your previous collection was kept.": "Impossible de restaurer la sauvegarde. Votre collection précédente a été conservée.",
+    "Could not restore backup: {0}": "Impossible de restaurer la sauvegarde : {0}"
 }

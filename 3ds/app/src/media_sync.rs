@@ -71,12 +71,14 @@ impl MediaSync {
         let thread_changed = changed.clone();
         let thread_state = state.clone();
         let thread_cancel = cancel.clone();
+        let effective_connections = super::hw::profile().effective_media_connections(connections);
         let thread = std::thread::Builder::new()
             .name("media-sync".into())
             .stack_size(384 * 1024)
             .spawn(move || {
+                super::hw::lower_background_thread_priority(4);
                 let config = move || MediaSyncConfig {
-                    max_connections: connections,
+                    max_connections: effective_connections,
                     priority: Some(thread_priority.clone()),
                     changed: Some(thread_changed.clone()),
                     paused: Some(thread_paused.clone()),

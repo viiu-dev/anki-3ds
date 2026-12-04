@@ -390,5 +390,12 @@
     "Update available: {0}": "アップデートあり: {0}",
     "Up to date (v{0})": "最新です (v{0})",
     "Update check failed: {0}": "確認に失敗しました: {0}",
-    "[Y] Dismiss": "[Y] 閉じる"
+    "[Y] Dismiss": "[Y] 閉じる",
+    "Restore from backup": "バックアップから復元",
+    "Restore from backup [A]": "バックアップから復元 [A]",
+    "Restore from backup [Y]": "バックアップから復元 [Y]",
+    "A restores selected backup. B returns.": "Aで選択したバックアップを復元。Bで戻ります。",
+    "Restore failed": "復元に失敗しました",
+    "Could not restore backup. Your previous collection was kept.": "バックアップを復元できませんでした。元のコレクションは保持されました。",
+    "Could not restore backup: {0}": "バックアップを復元できませんでした: {0}"
 }

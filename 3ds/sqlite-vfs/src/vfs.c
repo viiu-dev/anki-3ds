@@ -228,3 +228,9 @@ int anki_3ds_vfs_register(void) {
 u32 anki_3ds_vfs_flushes(void) { return flush_count; }
 u32 anki_3ds_vfs_last_result(void) { return last_result; }
 u32 anki_3ds_heap_used(void) { return mallinfo().uordblks; }
+void anki_3ds_vfs_set_soft_heap_limit(int64_t bytes) {
+    if (anki_3ds_vfs_register() == SQLITE_OK) {
+        sqlite3_soft_heap_limit64(bytes);
+    }
+}
+int anki_3ds_vfs_release_memory(int bytes) { return sqlite3_release_memory(bytes); }
